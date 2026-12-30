@@ -2,12 +2,16 @@ import { common, Want, wantConstant } from '@kit.AbilityKit';
 import { preferences, uniformTypeDescriptor } from '@kit.ArkData';
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
+import { util } from '@kit.ArkTS';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
+import { systemShare } from '@kit.ShareKit';
 import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, parentPath } from '../services/FileService';
 import { UpdatePackage, UpdateService } from '../services/UpdateService';
 import { Breadcrumb, FILE_TYPES, availableName, breadcrumbs, displayFiles, fileType, isArchive, nameParts } from '../services/Library';
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
+import { DirectorySummary, RenameTarget, TypeCount, buildRenames, fileCsv, filterAdvanced, summarize, validName } from '../services/FileTools';
+import { OfflineEntry, OfflineStore } from '../services/OfflineStore';
 
 const INK = '#142842';
 const MUTED = '#60758B';
@@ -75,6 +79,8 @@ interface BrowseSnapshot {
   results: FileItem[];
   files: FileItem[];
   offset: number;
+  modifiedDays: number;
+  minimumBytes: number;
 }
 
 interface CachedDirectory {
@@ -116,6 +122,11 @@ struct Index {
   private pdfController: pdfViewManager.PdfController = new pdfViewManager.PdfController();
   private previewSequence: number = 0;
   private previewHandedOff: boolean = false;
+  private offlineStore?: OfflineStore;
+  private offlineTarget?: OfflineEntry;
+  private renameItems: FileItem[] = [];
+  private toolTicket: number = 0;
+  private textDestination: string = '/';
   private previewPath: string = '';
   private pendingDelete: FileItem[] = [];
   private settings?: preferences.Preferences;
@@ -180,6 +191,19 @@ struct Index {
   @State conflictName: string = '';
   @State folderError: string = '';
   @State failedPath: string = '';
+  @State offlineFiles: OfflineEntry[] = [];
+  @State modifiedDays: number = 0;
+  @State minimumBytes: number = 0;
+  @State toolBusy: boolean = false;
+  @State toolNote: string = '';
+  @State hashA: string = '';
+  @State hashB: string = '';
+  @State compareItems: FileItem[] = [];
+  @State renamePrefix: string = '';
+  @State numberRenames: boolean = false;
+  @State renamePreview: RenameTarget[] = [];
+  @State directorySummary?: DirectorySummary = undefined;
+  @State pastedText: string = '';
 
   aboutToAppear(): void {
     this.initialize();
@@ -461,7 +485,8 @@ struct Index {
     }
     return { library: this.library, path: this.path, filter: this.filter, kind: this.kind,
       sort: this.sort, reversed: this.reversed, grid: this.grid, searched: this.searched,
-      results: this.results, files: this.files, offset: Math.max(0, offset) };
+      results: this.results, files: this.files, offset: Math.max(0, offset),
+      modifiedDays: this.modifiedDays, minimumBytes: this.minimumBytes };
   }
 
   private async browse(path: string): Promise<void> {
@@ -489,6 +514,8 @@ struct Index {
     this.path = previous.path;
     this.filter = previous.filter;
     this.kind = previous.kind;
+    this.modifiedDays = previous.modifiedDays;
+    this.minimumBytes = previous.minimumBytes;
     this.sort = previous.sort;
     this.reversed = previous.reversed;
     this.grid = previous.grid;
@@ -513,7 +540,14 @@ struct Index {
     this.reversed = false;
     this.cachedDirectory = undefined;
     this.browseStack = [];
+    this.offlineFiles = [];
+    this.offlineStore = undefined;
     try {
+      if (this.settings) {
+        const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        this.offlineStore = new OfflineStore(context.filesDir, this.settings, this.libraryKey);
+        this.offlineFiles = this.offlineStore.read();
+      }
       const saved = this.settings?.getSync(this.libraryKey, '') as string;
       if (saved) {
         const data = JSON.parse(saved) as LocalLibrary;
@@ -559,6 +593,8 @@ struct Index {
     this.library = mode;
     this.endSelection();
     this.kind = '全部';
+    this.modifiedDays = 0;
+    this.minimumBytes = 0;
     this.folderError = '';
     this.failedPath = '';
     this.browseStack = [];
@@ -852,6 +888,8 @@ struct Index {
     this.favorites = [];
     this.recent = [];
     this.results = [];
+    this.offlineFiles = [];
+    this.offlineStore = undefined;
     this.libraryKey = '';
     this.useLibrary('folder');
     this.path = '/';
@@ -866,7 +904,7 @@ struct Index {
 
   private visible(): FileItem[] {
     const term = this.library === 'search' && this.filter.trim() === this.searched ? '' : this.filter;
-    return displayFiles(this.itemsInView(), term, this.kind,
+    return displayFiles(filterAdvanced(this.itemsInView(), this.modifiedDays, this.minimumBytes), term, this.kind,
       this.library === 'recent' ? '访问顺序' : this.sort, this.reversed);
   }
 
@@ -908,6 +946,9 @@ struct Index {
   }
 
   private closeSheet(): void {
+    if (this.toolBusy) {
+      return;
+    }
     if (this.sheet === 'upload-conflict') {
       this.conflictAll = false;
       this.resolveConflict('skip');
@@ -925,6 +966,7 @@ struct Index {
       return;
     }
     this.sheet = '';
+    this.toolTicket++;
     this.previewSequence++;
     this.preview = '';
     if (this.previewPdf) {
@@ -1499,58 +1541,357 @@ struct Index {
     }
   }
 
-  private async openWith(item: FileItem): Promise<void> {
+  private async systemFile(path: string, file: FileItem, share: boolean): Promise<void> {
+    const uri = fileUri.getUriFromPath(path);
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    const suffix = file.name.match(/\.[\w-]{1,12}$/)?.[0] ?? '';
+    let type = 'general.file';
+    if (suffix) {
+      try {
+        const matched = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(suffix);
+        if (matched && !matched.startsWith('flex.')) {
+          type = matched;
+        }
+      } catch {
+        // Unknown formats can still be shared as files.
+      }
+    }
+    if (share) {
+      const data = new systemShare.SharedData({ utd: type, uri: uri, title: file.name });
+      const panel = new systemShare.ShareController(data);
+      await panel.show(context, { selectionMode: systemShare.SelectionMode.SINGLE });
+      return;
+    }
+    const want: Want = {
+      action: 'ohos.want.action.viewData', uri: uri,
+      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+      parameters: { 'ohos.ability.params.showDefaultPicker': true }
+    };
+    if (type !== 'general.file') {
+      want.type = type;
+    }
+    await context.startAbility(want);
+  }
+
+  private async openWith(item: FileItem, share: boolean = false): Promise<void> {
     if (item.directory || this.transfer) {
       return;
     }
     const reusable = this.sheet === 'preview' && this.active?.path === item.path ? this.previewPath : '';
-    const control = this.beginTransfer('正在准备 · ' + item.name);
+    if (reusable) { this.previewHandedOff = true; }
+    this.closeSheet();
+    const control = this.beginTransfer((share ? '准备分享 · ' : '正在准备 · ') + item.name);
     let path = reusable;
     let handedOff = false;
     try {
       if (!path) {
+        const local = this.offlineFiles.find((entry: OfflineEntry): boolean =>
+          entry.file.path === item.path && entry.file.modified === item.modified && entry.bytes === item.size);
+        if (local && this.offlineStore) {
+          const cached = this.offlineStore.path(local);
+          if (await fs.access(cached).catch(() => false)) {
+            await this.systemFile(cached, item, share);
+            return;
+          }
+        }
         path = await this.tempDocument(item);
         await this.service.download([item], path, control, (progress: number) => { this.fraction = progress; });
       }
       control.check();
-      const suffix = nameParts(item.name)[1];
-      const want: Want = {
-        action: 'ohos.want.action.viewData',
-        uri: fileUri.getUriFromPath(path),
-        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
-        parameters: { 'ohos.ability.params.showDefaultPicker': true }
-      };
-      if (suffix) {
-        try {
-          const type = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(suffix);
-          if (type && !type.startsWith('flex.')) {
-            want.type = type;
-          }
-        } catch {
-          // The file picker can infer a handler from the file URI.
-        }
-      }
-      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      await context.startAbility(want);
+      await this.systemFile(path, item, share);
       handedOff = true;
-      if (this.previewPath === path) {
-        this.previewHandedOff = true;
-      }
-    } catch {
-      this.status = control.cancelled ? '已取消打开。' : '无法用其他应用打开。请先下载，或确认已安装能读取该格式的应用。';
+    } catch (error) {
+      this.status = control.cancelled ? '已取消。' : this.explain(error as Error);
     } finally {
       this.endTransfer();
-      if (path && !reusable && !handedOff) {
+      if (path && !handedOff) {
         await this.removeTempDocument(path);
       }
     }
   }
 
-  private copyName(item: FileItem): void {
-    const value = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, item.name);
+  private async saveOffline(item: FileItem): Promise<void> {
+    const store = this.offlineStore;
+    if (!store || item.directory || this.transfer) {
+      return;
+    }
+    this.closeSheet();
+    const control = this.beginTransfer('保存离线 · ' + item.name);
+    let pending: OfflineEntry | undefined;
+    try {
+      pending = await store.prepare(item);
+      await this.service.download([item], store.path(pending), control, (progress: number) => {
+        this.fraction = progress;
+      });
+      control.check();
+      this.offlineFiles = await store.save(pending);
+      pending = undefined;
+      this.finishTransfer('保存离线 · ' + item.name, '已保存到本机', true);
+      this.status = '已保存离线文件。';
+    } catch (error) {
+      const message = control.cancelled ? '已取消保存。' : this.explain(error as Error);
+      this.finishTransfer('保存离线 · ' + item.name, message, false);
+      this.status = message;
+    } finally {
+      if (pending) {
+        await store.discard(pending);
+      }
+    }
+  }
+
+  private async openOffline(entry: OfflineEntry, share: boolean = false): Promise<void> {
+    const store = this.offlineStore;
+    if (!store) {
+      return;
+    }
+    try {
+      const path = store.path(entry);
+      if (!await fs.access(path)) {
+        this.status = '本地副本已丢失，可重新保存离线。';
+        return;
+      }
+      await this.systemFile(path, entry.file, share);
+    } catch (error) {
+      this.status = this.explain(error as Error);
+    }
+  }
+
+  private async removeOffline(): Promise<void> {
+    const entry = this.offlineTarget;
+    const store = this.offlineStore;
+    if (!store || !entry || this.toolBusy) {
+      return;
+    }
+    if (this.transfer) {
+      this.toolNote = '请等待当前传输结束再移除副本。';
+      return;
+    }
+    this.toolBusy = true;
+    try {
+      this.offlineFiles = await store.remove(entry);
+      this.toolBusy = false;
+      this.closeSheet();
+      this.status = '已移除本机副本。';
+    } catch (error) {
+      this.toolNote = this.explain(error as Error);
+    } finally {
+      this.toolBusy = false;
+    }
+  }
+
+  private copyValue(text: string, message: string): void {
+    const value = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     pasteboard.getSystemPasteboard().setData(value).then(() => {
-      this.status = '已复制文件名。';
-    }).catch(() => { this.status = '无法复制文件名。'; });
+      this.status = message;
+      if (this.sheet) { this.toolNote = message; }
+    }).catch(() => {
+      this.status = '无法复制到剪贴板。';
+      if (this.sheet) { this.toolNote = this.status; }
+    });
+  }
+
+  private copyName(item: FileItem): void {
+    this.copyValue(item.name, '已复制文件名。');
+  }
+
+  private beginTool(kind: string, title: string): void {
+    this.sheet = kind;
+    this.title = title;
+    this.toolNote = '';
+    this.hashA = '';
+    this.hashB = '';
+  }
+
+  private async checkFileContent(items: FileItem[]): Promise<void> {
+    if (!items.length || items.some((item: FileItem) => item.directory) || this.toolBusy) {
+      return;
+    }
+    this.compareItems = items;
+    this.beginTool('checksum', items.length === 2 ? '文件内容比对' : 'SHA-256 校验');
+    this.toolBusy = true;
+    try {
+      this.hashA = await this.service.sha256(items[0]);
+      if (items.length === 2) {
+        this.hashB = await this.service.sha256(items[1]);
+        this.toolNote = this.hashA === this.hashB ? '两个文件的内容一致。' : '两个文件的内容不同。';
+      }
+    } catch (error) {
+      this.toolNote = this.explain(error as Error);
+    } finally {
+      this.toolBusy = false;
+    }
+  }
+
+  private openBatchRename(): void {
+    const items = this.visible().filter((item: FileItem) => this.selection.includes(item.path));
+    if (items.length < 2 || items.some((item: FileItem) => item.directory)) {
+      this.status = '请选择至少两个文件。';
+      return;
+    }
+    this.renameItems = items;
+    this.renamePrefix = '';
+    this.numberRenames = false;
+    this.renamePreview = [];
+    this.beginTool('batch-rename', '批量重命名');
+  }
+
+  private canBatchRename(): boolean {
+    const items = this.chosen();
+    return items.length >= 2 && !items.some((item: FileItem) => item.directory);
+  }
+
+  private canCompare(): boolean {
+    const items = this.chosen();
+    return items.length === 2 && !items.some((item: FileItem) => item.directory);
+  }
+
+  private planRenames(): void {
+    try {
+      this.renamePreview = buildRenames(this.renameItems, this.renamePrefix, this.numberRenames);
+      this.toolNote = this.renamePreview.length ? '' : '没有需要修改的名称。';
+    } catch (error) {
+      this.renamePreview = [];
+      this.toolNote = this.explain(error as Error);
+    }
+  }
+
+  private async applyRenames(): Promise<void> {
+    const moves = this.renamePreview;
+    if (!moves.length || this.toolBusy) {
+      return;
+    }
+    this.toolBusy = true;
+    let submitted = false;
+    try {
+      const folders = new Map<string, Map<string, string>>();
+      for (const move of moves) {
+        const parent = parentPath(move.item.path);
+        if (!folders.has(parent)) {
+          const existing = await this.service.list(parent);
+          const listed = new Map<string, string>();
+          existing.forEach((item: FileItem) => { listed.set(item.name.toLowerCase(), item.path); });
+          folders.set(parent, listed);
+        }
+        const names = folders.get(parent);
+        const occupant = names?.get(move.name.toLowerCase());
+        if (occupant && occupant !== move.item.path) {
+          throw new Error('目标目录已存在“' + move.name + '”。');
+        }
+        names?.set(move.name.toLowerCase(), move.path);
+      }
+      submitted = true;
+      await this.service.move(moves.map((move: RenameTarget) => move.item),
+        moves.map((move: RenameTarget) => move.path), 'rename');
+      for (const move of moves) {
+        this.relocateLocal(move.item, move.path);
+      }
+      this.toolBusy = false;
+      this.closeSheet();
+      await this.refreshView();
+      this.endSelection();
+      this.status = '已重命名 ' + moves.length + ' 个文件。';
+    } catch (error) {
+      if (submitted) {
+        await this.refreshView();
+        this.endSelection();
+        this.renamePreview = [];
+      }
+      this.toolNote = this.explain(error as Error);
+    } finally {
+      this.toolBusy = false;
+    }
+  }
+
+  private showStatistics(): void {
+    this.directorySummary = summarize(this.files);
+    this.beginTool('statistics', '当前目录统计');
+  }
+
+  private async exportCsv(): Promise<void> {
+    if (this.toolBusy) {
+      return;
+    }
+    const items = this.visible();
+    if (!items.length) {
+      this.status = '当前没有可导出的文件。';
+      return;
+    }
+    this.closeSheet();
+    this.toolBusy = true;
+    try {
+      const options = new picker.DocumentSaveOptions();
+      options.newFileNames = ['文件清单.csv'];
+      const targets = await this.makePicker().save(options);
+      if (!targets.length) {
+        return;
+      }
+      const bytes = new util.TextEncoder().encodeInto(fileCsv(items)).buffer;
+      const output = await fs.open(targets[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
+      try {
+        let offset = 0;
+        while (offset < bytes.byteLength) {
+          const count = await fs.write(output.fd, bytes.slice(offset));
+          if (count <= 0) {
+            throw new Error('写入清单失败。');
+          }
+          offset += count;
+        }
+      } finally {
+        await fs.close(output);
+      }
+      this.status = '已导出 ' + items.length + ' 项 CSV 清单。';
+    } catch (error) {
+      this.status = this.explain(error as Error);
+    } finally {
+      this.toolBusy = false;
+    }
+  }
+
+  private createClipboardText(): void {
+    this.textDestination = this.path;
+    this.pastedText = '';
+    this.field = '剪贴板.txt';
+    this.beginTool('paste-file', '粘贴文字创建文件');
+  }
+
+  private async pasteIntoFile(): Promise<void> {
+    const ticket = this.toolTicket;
+    try {
+      const value = (await pasteboard.getSystemPasteboard().getData()).getPrimaryText();
+      if (this.sheet === 'paste-file' && ticket === this.toolTicket) {
+        if (!value) {
+          this.toolNote = '剪贴板里没有文本。';
+        } else if (value.length > 500000) {
+          this.toolNote = '剪贴板文本过长，请分段保存。';
+        } else {
+          this.pastedText = value;
+          this.toolNote = '';
+        }
+      }
+    } catch (error) {
+      this.toolNote = this.explain(error as Error);
+    }
+  }
+
+  private async savePastedText(): Promise<void> {
+    const name = this.field.trim();
+    if (!validName(name) || this.pastedText.length === 0 || this.pastedText.length > 500000) {
+      this.toolNote = '请输入有效的文件名和文本。';
+      return;
+    }
+    this.toolBusy = true;
+    try {
+      await this.service.createFile(childPath(this.textDestination, name), this.pastedText);
+      this.toolBusy = false;
+      this.closeSheet();
+      this.pastedText = '';
+      await this.load(this.textDestination);
+      this.status = '已创建 ' + name;
+    } catch (error) {
+      this.toolNote = this.explain(error as Error);
+    } finally {
+      this.toolBusy = false;
+    }
   }
 
   @Builder
@@ -1691,14 +2032,19 @@ struct Index {
   heading() {
     Column({ space: 7 }) {
       Row({ space: 12 }) {
-        this.iconButton($r('app.media.ui_menu'), '导航', () => { this.title = '导航'; this.sheet = 'navigation'; })
+        if (this.tab === 'files') {
+          this.iconButton($r('app.media.ui_menu'), '目录工具', () => { this.beginTool('directory-tools', '列表工具'); })
+        } else if (this.tab === 'offline') {
+          this.action('返回', () => { this.tab = 'files'; })
+        }
         if (this.tab === 'files') {
           Row({ space: 7 }) {
             Image($r('app.media.ui_brand')).width(29).height(29)
             Text('文件空间').fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
           }.layoutWeight(1)
         } else {
-          Text('传输中心').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+          Text(this.tab === 'offline' ? '离线文件' : '传输中心')
+            .fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
         }
         this.iconButton($r('app.media.ui_settings'), '设置', () => { this.settingsPage = 'home'; },
           !!this.pendingUpdate || !!this.offeredUpdate)
@@ -1728,7 +2074,7 @@ struct Index {
           () => { this.grid = !this.grid; this.saveLibrary(); })
         this.iconButton($r('app.media.ui_filter'), '按文件类型筛选', () => {
           this.title = '文件类型'; this.sheet = 'type';
-        }, this.kind !== '全部')
+        }, this.kind !== '全部' || this.modifiedDays > 0 || this.minimumBytes > 0)
         this.iconButton($r('app.media.ui_refresh'), '刷新', () => { this.refreshView(); })
       }.width('100%')
       if (this.filter.trim() && this.library !== 'search') {
@@ -1741,6 +2087,20 @@ struct Index {
         Button(this.kind + '  ×').fontSize(12).fontColor(BLUE).height(32).backgroundColor(PALE_BLUE)
           .accessibilityText('清除' + this.kind + '筛选')
           .onClick(() => { this.kind = '全部'; this.endSelection(); })
+      }
+      if (this.modifiedDays || this.minimumBytes) {
+        Row({ space: 6 }) {
+          if (this.modifiedDays) {
+            Button('最近 ' + this.modifiedDays + ' 天 ×').fontSize(12).fontColor(BLUE).height(32).backgroundColor(PALE_BLUE)
+              .accessibilityText('清除修改时间筛选')
+              .onClick(() => { this.modifiedDays = 0; this.endSelection(); })
+          }
+          if (this.minimumBytes) {
+            Button('大于等于 ' + sizeLabel(this.minimumBytes) + ' ×').fontSize(12).fontColor(BLUE)
+              .height(32).backgroundColor(PALE_BLUE).accessibilityText('清除大小筛选')
+              .onClick(() => { this.minimumBytes = 0; this.endSelection(); })
+          }
+        }.width('100%')
       }
       if (!this.selecting && this.library === 'folder') {
         Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(7) } }) {
@@ -1894,11 +2254,12 @@ struct Index {
       } else if (this.busy && !this.itemsInView().length) {
         LoadingProgress().width(32).height(32).color(BLUE).margin({ top: 18 })
       } else if (!this.visible().length) {
-        Text(this.filter || this.kind !== '全部' ? '没有匹配的文件' :
+        Text(this.filter || this.kind !== '全部' || this.modifiedDays || this.minimumBytes ? '没有匹配的文件' :
           this.library === 'favorites' ? '还没有收藏的文件' : this.library === 'recent' ?
           '还没有访问记录' : '此文件夹为空').fontColor(MUTED).fontSize(15)
           .margin({ top: 32, bottom: 20 })
-        if (this.library === 'folder' && !this.filter && this.kind === '全部') {
+        if (this.library === 'folder' && !this.filter && this.kind === '全部' &&
+          !this.modifiedDays && !this.minimumBytes) {
           this.action('上传文件', () => { this.selectUploads(); }, true)
         }
       }
@@ -2019,6 +2380,9 @@ struct Index {
           this.settingsRow('传输记录', this.history.length + ' 条记录', () => {
             this.settingsPage = ''; this.tab = 'transfers';
           })
+          this.settingsRow('离线文件', this.offlineFiles.length + ' 个本地副本', () => {
+            this.settingsPage = ''; this.tab = 'offline';
+          })
           this.sectionLabel('应用与版本')
           this.settingsRow('版本更新', this.pendingUpdate ? '已下载，等待签名' : this.offeredUpdate ?
             '发现 v' + this.offeredUpdate.version : '当前版本 v' + this.installedVersion, () => { this.showUpdates(); })
@@ -2089,40 +2453,118 @@ struct Index {
 
   @Builder
   details(item: FileItem) {
-    Text((item.directory ? '文件夹' : sizeLabel(item.size)) + (item.modified ? '  ·  ' + item.modified.slice(0, 10) : ''))
-      .fontSize(13).fontColor(MUTED).width('100%')
-    Row({ space: 8 }) {
-      this.action('下载', () => { this.download([item]); }, true)
-      if (!item.directory && this.previewFormat(item)) {
-        this.action('预览', () => { this.showPreview(item); })
+    Scroll() {
+      Column({ space: 7 }) {
+        Text((item.directory ? '文件夹' : sizeLabel(item.size)) + (item.modified ? '  ·  ' + item.modified.slice(0, 10) : ''))
+          .fontSize(13).fontColor(MUTED).width('100%')
+        this.sectionLabel('查看与校验')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
+          this.action('文件属性', () => { this.beginTool('properties', '文件属性'); })
+          if (!item.directory && this.previewFormat(item)) {
+            this.action('预览', () => { this.showPreview(item); })
+          }
+          if (!item.directory) {
+            this.action('SHA-256 校验', () => { this.checkFileContent([item]); })
+          }
+        }.width('100%')
+        this.sectionLabel('保存与分享')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
+          this.action('下载', () => { this.download([item]); }, true)
+          if (!item.directory) {
+            this.action('保存离线', () => { this.saveOffline(item); })
+            this.action('系统分享', () => { this.openWith(item, true); })
+            this.action('用其他应用打开', () => { this.openWith(item); })
+          }
+        }.width('100%')
+        this.sectionLabel('整理')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
+          this.action(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
+            () => { this.favorite(item); })
+          this.action('重命名', () => { this.showForm('rename', '重命名', item.name); })
+          this.action('复制', () => { this.stage([item], 'copy'); })
+          this.action('移动', () => { this.stage([item], 'move'); })
+          if (this.library !== 'folder') {
+            this.action('所在目录', () => { this.closeSheet(); this.browse(parentPath(item.path)); })
+          }
+          if (!item.directory && isArchive(item.name)) {
+            this.action('解压', () => {
+              this.showForm('extract', '解压到同级目录', item.name.replace(/\.(zip|tar\.gz|tgz)$/i, '') + '-解压');
+            })
+          } else {
+            this.action('压缩', () => { this.showArchive([item]); })
+          }
+          this.action('删除', () => { this.askDelete([item]); })
+        }.width('100%')
+      }.width('100%')
+    }.width('100%').constraintSize({ maxHeight: 435 })
+  }
+
+  @Builder
+  bottomLabel(icon: Resource, label: string, selected: boolean, run: () => void) {
+    Button() {
+      Column({ space: 3 }) {
+        Image(icon).width(20).height(20).opacity(selected ? 1 : 0.63)
+        Text(label).fontSize(11).fontColor(selected ? BLUE : MUTED)
+          .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
       }
-      this.action('重命名', () => { this.showForm('rename', '重命名', item.name); })
-    }.width('100%')
-    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
-      this.action('复制文件名', () => { this.copyName(item); this.closeSheet(); })
-      if (!item.directory) {
-        this.action('用其他应用打开', () => { this.openWith(item); })
-      }
-    }.width('100%')
-    Row({ space: 8 }) {
-      this.action(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
-        () => { this.favorite(item); })
-      if (this.library !== 'folder') {
-        this.action('所在目录', () => { this.closeSheet(); this.load(parentPath(item.path)); })
-      }
-      if (!item.directory && isArchive(item.name)) {
-        this.action('解压', () => {
-          this.showForm('extract', '解压到同级目录', item.name.replace(/\.(zip|tar\.gz|tgz)$/i, '') + '-解压');
+    }.type(ButtonType.Normal).layoutWeight(1).height(51).padding(0).borderRadius(10)
+      .backgroundColor(selected ? PALE_BLUE : WHITE).accessibilityText(label).onClick(run)
+  }
+
+  @Builder
+  bottomNavigation() {
+    Row({ space: 4 }) {
+      this.bottomLabel($r('app.media.ui_folder'), '文件',
+        this.tab === 'files' && (this.library === 'folder' || this.library === 'search'), () => {
+          if (this.tab !== 'files' || this.library !== 'folder') {
+            this.tab = 'files'; this.useLibrary('folder');
+          }
         })
+      this.bottomLabel($r('app.media.ui_favorite'), '收藏', this.tab === 'files' && this.library === 'favorites', () => {
+        if (this.library !== 'favorites') { this.useLibrary('favorites'); }
+        this.tab = 'files';
+      })
+      this.bottomLabel($r('app.media.ui_recent'), '最近', this.tab === 'files' && this.library === 'recent', () => {
+        if (this.library !== 'recent') { this.useLibrary('recent'); }
+        this.tab = 'files';
+      })
+      this.bottomLabel($r('app.media.ui_transfers'), '传输', this.tab === 'transfers', () => { this.tab = 'transfers'; })
+    }.width('100%').padding({ left: 8, right: 8, top: 4, bottom: 5 })
+      .backgroundColor(WHITE).border({ width: { top: 1 }, color: LINE })
+  }
+
+  @Builder
+  offlineScreen() {
+    Column({ space: 10 }) {
+      if (!this.offlineFiles.length) {
+        Text('还没有离线文件').fontSize(16).fontColor(INK).margin({ top: 26 })
+        Text('在文件操作中选择「保存离线」。').fontSize(13).fontColor(MUTED)
       } else {
-        this.action('压缩', () => { this.showArchive([item]); })
+        Text(this.offlineFiles.length + ' 个文件 · ' + sizeLabel(this.offlineFiles.reduce(
+          (total: number, entry: OfflineEntry): number => total + entry.bytes, 0)))
+          .fontSize(13).fontColor(MUTED).width('100%')
       }
-    }.width('100%')
-    Row({ space: 8 }) {
-      this.action('复制', () => { this.stage([item], 'copy'); })
-      this.action('移动', () => { this.stage([item], 'move'); })
-      this.action('删除', () => { this.askDelete([item]); })
-    }.width('100%')
+      List({ space: 8 }) {
+        ForEach(this.offlineFiles, (entry: OfflineEntry) => {
+          ListItem() {
+            Column({ space: 6 }) {
+              Text(entry.file.name).fontSize(15).fontColor(INK).width('100%')
+                .onClick(() => { this.openOffline(entry); })
+              Text(sizeLabel(entry.bytes) + '  ·  ' + new Date(entry.savedAt).toLocaleDateString('zh-CN'))
+                .fontSize(12).fontColor(MUTED).width('100%')
+              Row({ space: 8 }) {
+                this.action('打开', () => { this.openOffline(entry); }, true)
+                this.action('分享', () => { this.openOffline(entry, true); })
+                this.action('移除', () => {
+                  this.offlineTarget = entry;
+                  this.beginTool('remove-offline', '移除离线文件');
+                })
+              }.width('100%')
+            }.width('100%').padding(12).backgroundColor(WHITE).borderRadius(13)
+          }
+        }, (entry: OfflineEntry): string => entry.id)
+      }.width('100%').layoutWeight(1)
+    }.width('100%').layoutWeight(1).padding({ left: 14, right: 14, top: 14 })
   }
 
   @Builder
@@ -2152,10 +2594,27 @@ struct Index {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             ForEach(FILE_TYPES, (kind: string) => {
               this.action(kind, () => {
-                this.kind = kind; this.endSelection(); this.closeSheet();
+                this.kind = kind; this.endSelection();
               }, this.kind === kind)
             })
           }.width('100%')
+          this.sectionLabel('修改时间')
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(5) } }) {
+            ForEach([0, 7, 30], (days: number) => {
+              this.action(days ? '近 ' + days + ' 天' : '不限', () => {
+                this.modifiedDays = days; this.endSelection();
+              }, days === this.modifiedDays)
+            })
+          }.width('100%')
+          this.sectionLabel('文件大小')
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(5) } }) {
+            ForEach([0, 1048576, 10485760, 104857600], (bytes: number) => {
+              this.action(bytes ? '≥ ' + sizeLabel(bytes) : '不限', () => {
+                this.minimumBytes = bytes; this.endSelection();
+              }, bytes === this.minimumBytes)
+            })
+          }.width('100%')
+          this.action('完成', () => { this.closeSheet(); }, true)
         } else if (this.sheet === 'batch') {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             this.action('全选当前结果', () => {
@@ -2166,6 +2625,8 @@ struct Index {
             this.action('移动', () => { this.stage(this.chosen(), 'move'); })
             this.action('删除', () => { this.askDelete(this.chosen()); })
             this.action('压缩', () => { this.showArchive(this.chosen()); })
+            if (this.canBatchRename()) { this.action('批量重命名', () => { this.openBatchRename(); }) }
+            if (this.canCompare()) { this.action('比对内容', () => { this.checkFileContent(this.chosen()); }) }
           }.width('100%')
         } else if (this.sheet === 'new' || this.sheet === 'new-file' || this.sheet === 'rename' || this.sheet === 'archive' ||
           this.sheet === 'extract') {
@@ -2201,17 +2662,96 @@ struct Index {
             this.action('保留两份', () => { this.resolveConflict('keep'); }, true)
             this.action('覆盖', () => { this.resolveConflict('replace'); })
           }.width('100%')
-        } else if (this.sheet === 'navigation') {
-          this.settingsRow('全部文件', '', () => {
-            this.tab = 'files'; this.useLibrary('folder'); this.closeSheet();
-          })
-          this.settingsRow('收藏', '', () => {
-            this.tab = 'files'; this.useLibrary('favorites'); this.closeSheet();
-          })
-          this.settingsRow('最近访问', '', () => {
-            this.tab = 'files'; this.useLibrary('recent'); this.closeSheet();
-          })
-          this.settingsRow('传输中心', '', () => { this.tab = 'transfers'; this.closeSheet(); })
+        } else if (this.sheet === 'directory-tools') {
+          if (this.library === 'folder') {
+            this.settingsRow('当前目录统计', '数量、大小和文件类型', () => { this.showStatistics(); })
+            this.settingsRow('粘贴文字创建文件', '', () => { this.createClipboardText(); })
+          }
+          this.settingsRow('导出 CSV 清单', '导出当前列表的筛选结果', () => { this.exportCsv(); })
+        } else if (this.sheet === 'properties' && this.active) {
+          Text(this.active.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK)
+            .width('100%').copyOption(CopyOptions.LocalDevice)
+          Text(this.active.directory ? '类型  文件夹' :
+            '类型  ' + (this.active.mime || '文件') + '\n大小  ' + sizeLabel(this.active.size) + '（' + this.active.size + ' 字节）')
+            .fontSize(13).fontColor(MUTED).width('100%')
+          Text('修改时间  ' + (this.active.modified || '未知')).fontSize(13).fontColor(MUTED).width('100%')
+          Text(this.active.path).fontSize(13).fontColor(INK).width('100%').copyOption(CopyOptions.LocalDevice)
+          Row({ space: 8 }) {
+            this.action('复制文件名', () => { if (this.active) { this.copyName(this.active); } })
+            this.action('复制路径', () => { if (this.active) { this.copyValue(this.active.path, '已复制路径。'); } })
+          }.width('100%')
+        } else if (this.sheet === 'checksum') {
+          if (this.toolBusy) {
+            Text('正在计算校验值…').fontSize(13).fontColor(MUTED).width('100%')
+          }
+          if (this.compareItems.length) {
+            Text(this.compareItems[0].name).fontSize(14).fontColor(INK).width('100%')
+            if (this.hashA) {
+              Text(this.hashA).fontSize(12).fontColor(MUTED).width('100%')
+                .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+            }
+          }
+          if (this.compareItems.length === 2) {
+            Text(this.compareItems[1].name).fontSize(14).fontColor(INK).width('100%')
+            if (this.hashB) {
+              Text(this.hashB).fontSize(12).fontColor(MUTED).width('100%')
+                .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+            }
+          }
+          if (this.hashA && this.compareItems.length === 1) {
+            this.action('复制校验值', () => { this.copyValue(this.hashA, '已复制校验值。'); })
+          }
+        } else if (this.sheet === 'batch-rename') {
+          TextInput({ placeholder: this.numberRenames ? '新文件的统一前缀' : '在原文件名前添加的前缀',
+            text: this.renamePrefix }).height(48).backgroundColor(WHITE).fontColor(INK).enabled(!this.toolBusy)
+            .onChange((value: string) => { this.renamePrefix = value; this.renamePreview = []; })
+          Row({ space: 9 }) {
+            this.action('添加前缀', () => { this.numberRenames = false; this.renamePreview = []; }, !this.numberRenames)
+            this.action('按序编号', () => { this.numberRenames = true; this.renamePreview = []; }, this.numberRenames)
+          }.width('100%')
+          if (this.renamePreview.length) {
+            Scroll() {
+              Column({ space: 8 }) {
+                ForEach(this.renamePreview, (move: RenameTarget) => {
+                  Text(move.item.name + ' → ' + move.name).width('100%').fontSize(12).fontColor(INK)
+                }, (move: RenameTarget) => move.item.path)
+              }.width('100%')
+            }.width('100%').constraintSize({ maxHeight: 180 })
+          }
+          Row({ space: 8 }) {
+            this.action('预览名称', () => { if (!this.toolBusy) { this.planRenames(); } })
+            if (this.renamePreview.length) {
+              this.action(this.toolBusy ? '处理中…' : '确认重命名', () => { this.applyRenames(); }, true)
+            }
+          }.width('100%')
+        } else if (this.sheet === 'statistics' && this.directorySummary) {
+          Text('文件 ' + this.directorySummary.files + ' 个 · 文件夹 ' + this.directorySummary.folders + ' 个')
+            .fontSize(15).fontColor(INK).width('100%')
+          Text('文件总大小  ' + sizeLabel(this.directorySummary.bytes)).fontSize(15).fontColor(INK).width('100%')
+          Text('仅统计这一层目录。').fontSize(12).fontColor(MUTED).width('100%')
+          ForEach(this.directorySummary.types, (entry: TypeCount) => {
+            Row() {
+              Text(entry.label).fontSize(13).fontColor(INK).layoutWeight(1)
+              Text(entry.count + ' 个').fontSize(13).fontColor(MUTED)
+            }.width('100%')
+          }, (entry: TypeCount) => entry.label)
+        } else if (this.sheet === 'paste-file') {
+          TextInput({ placeholder: '文件名', text: this.field }).height(47).backgroundColor(WHITE).fontColor(INK)
+            .onChange((value: string) => { this.field = value; })
+          TextArea({ placeholder: '粘贴或输入要保存的文字', text: this.pastedText }).height(148)
+            .backgroundColor(WHITE).fontColor(INK).maxLength(500000)
+            .onChange((value: string) => { this.pastedText = value; })
+          Row({ space: 9 }) {
+            PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+              .height(44).onClick((event: ClickEvent, result: PasteButtonOnClickResult) => {
+                if (result === PasteButtonOnClickResult.SUCCESS && !this.toolBusy) { this.pasteIntoFile(); }
+              })
+            this.action(this.toolBusy ? '正在保存…' : '保存文本文件', () => { this.savePastedText(); }, true)
+          }.width('100%')
+        } else if (this.sheet === 'remove-offline') {
+          Text('移除手机里的副本“' + (this.offlineTarget?.file.name ?? '') + '”？')
+            .fontSize(14).fontColor(INK).width('100%')
+          this.action('移除本地副本', () => { this.removeOffline(); }, true)
         } else if (this.sheet === 'updates') {
           Text('当前版本 ' + this.installedVersion).fontSize(14).fontColor(MUTED).width('100%')
           if (this.pendingUpdate) {
@@ -2277,6 +2817,9 @@ struct Index {
             this.action('放弃修改', () => { this.editorText = this.editorOriginal; this.sheet = 'preview'; })
           }.width('100%')
         }
+        if (this.toolNote && ['properties', 'checksum', 'batch-rename', 'paste-file', 'remove-offline'].includes(this.sheet)) {
+          Text(this.toolNote).fontSize(13).fontColor(MUTED).width('100%')
+        }
       }.width('100%').constraintSize({ maxWidth: 520 }).padding({ left: 18, right: 18, top: 17, bottom: 24 })
         .backgroundColor(PAPER).borderRadius({ topLeft: 24, topRight: 24 })
     }.width('100%').height('100%')
@@ -2292,10 +2835,15 @@ struct Index {
           if (this.tab === 'files') {
             Column() { this.fileScreen() }.layoutWeight(1).width('100%')
               .padding({ left: 9, right: 9, top: 9 })
+          } else if (this.tab === 'offline') {
+            this.offlineScreen()
           } else {
             this.transfersScreen()
           }
           this.footer()
+          if (!this.selecting || this.tab !== 'files') {
+            this.bottomNavigation()
+          }
         }.width('100%').constraintSize({ maxWidth: 680 }).height('100%')
       } else {
         this.loginScreen()

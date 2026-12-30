@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
+import { util } from '@kit.ArkTS';
 
 export const DEFAULT_SOURCE = 'folder';
 const SESSION_COOKIE = 'filebrowser_quantum_jwt';
@@ -16,6 +17,7 @@ interface Listing {
   files?: RawItem[];
   folders?: RawItem[];
   content?: string;
+  checksums?: Record<string, string>;
 }
 
 interface SearchHit extends RawItem {
@@ -263,9 +265,10 @@ export class FileService {
     await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&isDir=true&override=false');
   }
 
-  async createFile(path: string): Promise<void> {
+  async createFile(path: string, content: string = ''): Promise<void> {
     const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
-    await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&override=false', headers, new ArrayBuffer(0));
+    const bytes = new util.TextEncoder().encodeInto(content);
+    await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&override=false', headers, bytes.buffer);
   }
 
   async remove(item: FileItem): Promise<void> {
@@ -303,6 +306,17 @@ export class FileService {
       throw new Error('服务器没有提供文本预览。');
     }
     return listing.content;
+  }
+
+  async sha256(item: FileItem): Promise<string> {
+    await this.renewIfNeeded();
+    const reply = await this.request(http.RequestMethod.GET, this.fileRoute(item.path) + '&checksum=sha256');
+    const listing = JSON.parse(reply.result as string) as Listing;
+    const digest = listing.checksums?.['sha256'] ?? '';
+    if (!/^[a-f0-9]{64}$/i.test(digest)) {
+      throw new Error('服务器没有返回有效的 SHA-256 校验值。');
+    }
+    return digest.toLowerCase();
   }
 
   async saveText(item: FileItem, content: string): Promise<void> {
