@@ -3,6 +3,7 @@ import { fileIo as fs } from '@kit.CoreFileKit';
 import { rcp } from '@kit.RemoteCommunicationKit';
 
 export const DEFAULT_SOURCE = 'folder';
+const SESSION_COOKIE = 'filebrowser_quantum_jwt';
 
 interface RawItem {
   name: string;
@@ -84,6 +85,41 @@ function checkStatus(status: number): void {
   }
 }
 
+export function readSessionCookie(cookies: string | string[] | undefined, header: Object,
+  https: boolean): string {
+  // Network Kit exposes libcurl's tab-separated cookie records in HttpResponse.cookies.
+  const stored = Array.isArray(cookies) ? cookies.slice() : [cookies ?? ''];
+  for (const entry of stored) {
+    for (const line of entry.split(/\r?\n/)) {
+      const fields = line.split('\t');
+      if (fields.length === 7 && fields[5] === SESSION_COOKIE && /^[A-Za-z0-9._~-]+$/.test(fields[6]) &&
+        (https || fields[3] === 'FALSE')) {
+        return SESSION_COOKIE + '=' + fields[6];
+      }
+    }
+  }
+
+  const headers = header as Record<string, string | string[]>;
+  for (const name of Object.keys(headers)) {
+    if (name.toLowerCase() === 'set-cookie') {
+      const value = headers[name];
+      stored.push(...(Array.isArray(value) ? value : [value]));
+    }
+  }
+  for (const value of stored) {
+    if (typeof value !== 'string') {
+      continue;
+    }
+    for (const line of value.split(/\r?\n|,(?=\s*[^\s;,=]+=)/)) {
+      const match = /^\s*(filebrowser_quantum_jwt=[A-Za-z0-9._~-]+)(?=\s*(?:;|$))/.exec(line);
+      if (match && (https || !/;\s*Secure\s*(?=;|$)/i.test(line))) {
+        return match[1];
+      }
+    }
+  }
+  return '';
+}
+
 export class FileService {
   private server: string = '';
   private source: string = DEFAULT_SOURCE;
@@ -135,20 +171,23 @@ export class FileService {
     const params: Record<string, string> = { 'username': username };
     const reply = await this.request(http.RequestMethod.POST, '/api/auth/login?' + query(params),
       { 'X-Password': encodeURIComponent(password), 'X-Secret': otp });
-    const cookie = /filebrowser_quantum_jwt=([^;\s,]+)/i.exec(reply.cookies ?? '');
+    const cookie = readSessionCookie(reply.cookies, reply.header, this.server.toLowerCase().startsWith('https://'));
     if (!cookie) {
+      if (/^\s*<(?:!doctype\s+html\b|html\b)/i.test(reply.result as string)) {
+        throw new Error('服务器返回了网页。请确认此地址可以访问 FileBrowser 的登录 API。');
+      }
       throw new Error('服务器未返回登录会话。');
     }
-    this.cookie = 'filebrowser_quantum_jwt=' + cookie[1];
+    this.cookie = cookie;
     this.authenticatedAt = Date.now();
   }
 
   async renewIfNeeded(): Promise<void> {
     if (this.cookie && Date.now() - this.authenticatedAt > 30 * 60 * 1000) {
       const reply = await this.request(http.RequestMethod.POST, '/api/auth/renew');
-      const cookie = /filebrowser_quantum_jwt=([^;\s,]+)/i.exec(reply.cookies ?? '');
+      const cookie = readSessionCookie(reply.cookies, reply.header, this.server.toLowerCase().startsWith('https://'));
       if (cookie) {
-        this.cookie = 'filebrowser_quantum_jwt=' + cookie[1];
+        this.cookie = cookie;
       }
       this.authenticatedAt = Date.now();
     }
