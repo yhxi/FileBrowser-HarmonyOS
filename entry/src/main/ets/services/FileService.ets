@@ -18,6 +18,19 @@ interface Listing {
   content?: string;
 }
 
+interface SearchHit extends RawItem {
+  path: string;
+  source: string;
+}
+
+interface ArchiveRequest {
+  fromSource: string;
+  destination: string;
+  paths?: string[];
+  path?: string;
+  format?: string;
+}
+
 export interface FileItem {
   name: string;
   path: string;
@@ -133,6 +146,15 @@ export class FileService {
     this.authenticatedAt = 0;
   }
 
+  session(): string {
+    return this.cookie;
+  }
+
+  resumeSession(cookie: string): void {
+    this.cookie = cookie;
+    this.authenticatedAt = Date.now();
+  }
+
   private fileRoute(path: string): string {
     const params: Record<string, string> = { 'source': this.source, 'path': path };
     return '/api/resources?' + query(params);
@@ -184,12 +206,15 @@ export class FileService {
 
   async renewIfNeeded(): Promise<void> {
     if (this.cookie && Date.now() - this.authenticatedAt > 30 * 60 * 1000) {
-      const reply = await this.request(http.RequestMethod.POST, '/api/auth/renew');
-      const cookie = readSessionCookie(reply.cookies, reply.header, this.server.toLowerCase().startsWith('https://'));
-      if (cookie) {
-        this.cookie = cookie;
-      }
-      this.authenticatedAt = Date.now();
+      await this.renewSession();
+    }
+  }
+
+  async renewSession(): Promise<void> {
+    const reply = await this.request(http.RequestMethod.POST, '/api/auth/renew');
+    const cookie = readSessionCookie(reply.cookies, reply.header, this.server.toLowerCase().startsWith('https://'));
+    if (cookie) {
+      this.resumeSession(cookie);
     }
   }
 
@@ -209,6 +234,22 @@ export class FileService {
     (listing.folders ?? []).forEach((item: RawItem) => result.push(this.makeItem(path, item, true)));
     (listing.files ?? []).forEach((item: RawItem) => result.push(this.makeItem(path, item, false)));
     return result;
+  }
+
+  async search(term: string): Promise<FileItem[]> {
+    await this.renewIfNeeded();
+    const params: Record<string, string> = { 'query': term, 'sources': this.source, 'limit': '120' };
+    const reply = await this.request(http.RequestMethod.GET, '/api/tools/search?' + query(params));
+    const hits = JSON.parse(reply.result as string) as SearchHit[];
+    return (hits ?? []).filter((hit: SearchHit): boolean => hit.source === this.source && hit.path !== '/')
+      .map((hit: SearchHit): FileItem => {
+        const path = '/' + hit.path.replace(/^\/+|\/+$/g, '');
+        const directory = hit.type === 'directory';
+        return {
+          name: path.slice(path.lastIndexOf('/') + 1), path: path + (directory ? '/' : ''),
+          directory: directory, size: hit.size ?? 0, modified: hit.modified ?? '', mime: hit.type ?? ''
+        };
+      });
   }
 
   private makeItem(path: string, item: RawItem, directory: boolean): FileItem {
@@ -257,6 +298,30 @@ export class FileService {
       throw new Error('服务器没有提供文本预览。');
     }
     return listing.content;
+  }
+
+  async saveText(item: FileItem, content: string): Promise<void> {
+    await this.renewIfNeeded();
+    const headers: Record<string, string> = { 'Content-Type': 'text/plain; charset=utf-8' };
+    await this.request(http.RequestMethod.PUT, this.fileRoute(item.path), headers, content);
+  }
+
+  async archive(items: FileItem[], destination: string): Promise<void> {
+    const body: ArchiveRequest = {
+      fromSource: this.source, paths: items.map((item: FileItem): string => item.path),
+      destination: destination, format: 'zip'
+    };
+    await this.archiveRequest('/api/resources/archive', body);
+  }
+
+  async extract(item: FileItem, destination: string): Promise<void> {
+    const body: ArchiveRequest = { fromSource: this.source, path: item.path, destination: destination };
+    await this.archiveRequest('/api/resources/unarchive', body);
+  }
+
+  private async archiveRequest(route: string, body: ArchiveRequest): Promise<void> {
+    await this.renewIfNeeded();
+    await this.request(http.RequestMethod.POST, route, { 'Content-Type': 'application/json' }, JSON.stringify(body));
   }
 
   async upload(uri: string, path: string, replace: boolean, transfer: TransferControl,

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "xyz.yhxi.filebrowser",
     "vendor": "yhxi",
-    "versionCode": 3,
-    "versionName": "1.1.1",
+    "versionCode": 4,
+    "versionName": "1.2.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

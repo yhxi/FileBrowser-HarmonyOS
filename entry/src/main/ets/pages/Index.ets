@@ -1,8 +1,11 @@
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
+import { LengthMetrics } from '@kit.ArkUI';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, parentPath } from '../services/FileService';
 import { UpdatePackage, UpdateService } from '../services/UpdateService';
+import { Breadcrumb, FILE_TYPES, breadcrumbs, displayFiles, fileType, isArchive } from '../services/Library';
+import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 
 const INK = '#132943';
 const MUTED = '#52677E';
@@ -35,6 +38,17 @@ interface HistoryRow {
   label: string;
   detail: string;
   finished: boolean;
+  date?: string;
+  retry?: FileItem[];
+}
+
+interface LocalLibrary {
+  favorites: FileItem[];
+  recent: FileItem[];
+  history: HistoryRow[];
+  grid: boolean;
+  sort: string;
+  reversed: boolean;
 }
 
 interface ServerSettings {
@@ -58,6 +72,9 @@ struct Index {
   private pendingDelete: FileItem[] = [];
   private settings?: preferences.Preferences;
   private updater?: UpdateService;
+  private libraryKey: string = '';
+  private archiveItems: FileItem[] = [];
+  private editorOriginal: string = '';
 
   @State ready: boolean = false;
   @State busy: boolean = false;
@@ -90,6 +107,21 @@ struct Index {
   @State offeredUpdate?: UpdatePackage = undefined;
   @State updateBusy: boolean = false;
   @State updateNote: string = '';
+  @State library: string = 'folder';
+  @State favorites: FileItem[] = [];
+  @State recent: FileItem[] = [];
+  @State results: FileItem[] = [];
+  @State searched: string = '';
+  @State kind: string = '全部';
+  @State grid: boolean = false;
+  @State reversed: boolean = false;
+  @State refreshing: boolean = false;
+  @State editorReady: boolean = false;
+  @State editorBusy: boolean = false;
+  @State editorText: string = '';
+  @State editorNote: string = '';
+  @State previewTextReady: boolean = false;
+  @State rememberLogin: boolean = true;
 
   aboutToAppear(): void {
     this.initialize();
@@ -106,7 +138,7 @@ struct Index {
         this.serverOrigin = server.origin;
         this.serverSource = server.source;
         this.service.configure(server.origin, server.source);
-        this.load('/', true);
+        this.resumeLogin();
       }
       this.updater = new UpdateService(context, store);
       this.installedVersion = this.updater.installedVersion;
@@ -127,6 +159,49 @@ struct Index {
     this.sheet = 'server';
   }
 
+  private async resumeLogin(): Promise<void> {
+    this.busy = true;
+    try {
+      const saved = await readLogin(this.serverOrigin);
+      if (!saved) {
+        this.restoreLibrary('');
+        await this.load('/', true);
+        return;
+      }
+      this.username = saved.username;
+      this.rememberLogin = true;
+      this.restoreLibrary(saved.username);
+      if (saved.session) {
+        this.service.resumeSession(saved.session);
+        try {
+          await this.service.renewSession();
+          await this.load('/');
+          if (this.ready) {
+            saved.session = this.service.session();
+            await writeLogin(saved).catch(() => {});
+            return;
+          }
+        } catch (error) {
+          if (!(error instanceof ApiError) || (error.status !== 401 && error.status !== 403)) {
+            throw error as Error;
+          }
+        }
+      }
+      this.service.resumeSession('');
+      this.password = saved.password;
+      if (saved.otpRequired) {
+        this.status = '会话已过期，请填写双重验证码。';
+      } else {
+        this.busy = false;
+        await this.signIn();
+      }
+    } catch (error) {
+      this.status = this.explain(error as Error);
+    } finally {
+      this.busy = false;
+    }
+  }
+
   private async saveServer(): Promise<void> {
     const origin = this.addressInput.trim().replace(/\/+$/, '');
     const source = this.sourceInput.trim();
@@ -138,7 +213,7 @@ struct Index {
       this.settingsError = '请输入文件服务上的目录来源名称。';
       return;
     }
-    if (this.transfer || this.busy || !this.settings) {
+    if (this.transfer || this.busy || this.editorBusy || !this.settings) {
       this.settingsError = '请等待当前操作结束后再保存。';
       return;
     }
@@ -158,12 +233,12 @@ struct Index {
     this.selection = [];
     this.clipboard = [];
     this.clipboardCount = 0;
-    this.history = [];
+    this.useLibrary('folder');
     this.password = '';
     this.otp = '';
     this.tab = 'files';
     this.closeSheet();
-    await this.load('/', true);
+    await this.resumeLogin();
   }
 
   private showUpdates(): void {
@@ -252,6 +327,10 @@ struct Index {
       this.selection = [];
       return true;
     }
+    if (this.library !== 'folder') {
+      this.useLibrary('folder');
+      return true;
+    }
     if (this.ready && this.path !== '/') {
       this.load(parentPath(this.path));
       return true;
@@ -261,6 +340,192 @@ struct Index {
 
   private explain(error: Error): string {
     return error.message || '无法连接文件服务，请检查手机上的 Tailscale 连接。';
+  }
+
+  private restoreLibrary(user: string): void {
+    this.libraryKey = 'library:' + JSON.stringify([this.serverOrigin, this.serverSource, user]);
+    this.favorites = [];
+    this.recent = [];
+    this.history = [];
+    this.grid = false;
+    this.sort = '名称';
+    this.reversed = false;
+    try {
+      const saved = this.settings?.getSync(this.libraryKey, '') as string;
+      if (saved) {
+        const data = JSON.parse(saved) as LocalLibrary;
+        this.favorites = data.favorites ?? [];
+        this.recent = data.recent ?? [];
+        this.history = data.history ?? [];
+        this.grid = data.grid ?? false;
+        this.sort = data.sort ?? '名称';
+        this.reversed = data.reversed ?? false;
+        this.sequence = Math.max(this.sequence, this.history[0]?.id ?? 0);
+      }
+    } catch {
+      this.status = '无法读取本机收藏和记录。';
+    }
+  }
+
+  private saveLibrary(): void {
+    const store = this.settings;
+    if (!store || !this.libraryKey) {
+      return;
+    }
+    const data: LocalLibrary = {
+      favorites: this.favorites, recent: this.recent, history: this.history,
+      grid: this.grid, sort: this.sort, reversed: this.reversed
+    };
+    try {
+      store.putSync(this.libraryKey, JSON.stringify(data));
+      store.flush().catch(() => { this.status = '无法保存本机记录。'; });
+    } catch {
+      this.status = '无法保存本机记录。';
+    }
+  }
+
+  private useLibrary(mode: string): void {
+    if (mode !== 'search' && this.library !== mode) {
+      if (this.library === 'search') {
+        this.loadVersion++;
+        this.busy = false;
+      }
+      this.filter = '';
+    }
+    this.library = mode;
+    this.selection = [];
+    this.kind = '全部';
+  }
+
+  private itemsInView(): FileItem[] {
+    switch (this.library) {
+      case 'favorites': return this.favorites;
+      case 'recent': return this.recent;
+      case 'search': return this.results;
+      default: return this.files;
+    }
+  }
+
+  private async searchEverywhere(value: string): Promise<void> {
+    const term = value.trim();
+    if (!term) {
+      this.status = '请输入要搜索的文件名。';
+      return;
+    }
+    this.useLibrary('search');
+    this.filter = term;
+    this.searched = term;
+    this.results = [];
+    this.busy = true;
+    this.status = '';
+    const version = ++this.loadVersion;
+    try {
+      const matches = await this.service.search(term);
+      if (version === this.loadVersion) {
+        this.results = matches;
+      }
+    } catch (error) {
+      if (version === this.loadVersion) {
+        this.status = this.explain(error as Error);
+      }
+    } finally {
+      if (version === this.loadVersion) {
+        this.busy = false;
+      }
+    }
+  }
+
+  private async refreshView(): Promise<void> {
+    if (this.busy || this.editorBusy) {
+      this.refreshing = false;
+      return;
+    }
+    try {
+      if (this.library === 'search') {
+        await this.searchEverywhere(this.searched);
+      } else if (this.library === 'folder') {
+        await this.load(this.path);
+      } else {
+        const mode = this.library;
+        const groups = new Map<string, FileItem[]>();
+        const current = this.itemsInView();
+        const key = this.libraryKey;
+        for (const item of current) {
+          const parent = parentPath(item.path);
+          if (!groups.has(parent)) {
+            try {
+              groups.set(parent, await this.service.list(parent));
+            } catch (error) {
+              if (error instanceof ApiError && error.status === 404) {
+                groups.set(parent, []);
+              } else {
+                this.status = this.explain(error as Error);
+                return;
+              }
+            }
+          }
+        }
+        if (key !== this.libraryKey || current !== this.itemsInView()) {
+          return;
+        }
+        const refreshed: FileItem[] = [];
+        for (const item of current) {
+          const latest = groups.get(parentPath(item.path))?.find((candidate: FileItem) => candidate.path === item.path);
+          if (latest) {
+            refreshed.push(latest);
+          }
+        }
+        if (mode === 'favorites') {
+          this.favorites = refreshed;
+        } else {
+          this.recent = refreshed;
+        }
+        this.selection = [];
+        this.saveLibrary();
+      }
+    } finally {
+      this.refreshing = false;
+    }
+  }
+
+  private favorite(item: FileItem): void {
+    if (this.favorites.some((other: FileItem): boolean => other.path === item.path)) {
+      this.favorites = this.favorites.filter((other: FileItem): boolean => other.path !== item.path);
+      this.status = '已取消收藏。';
+    } else {
+      this.favorites = [item, ...this.favorites].slice(0, 150);
+      this.status = '已收藏 ' + item.name;
+    }
+    this.saveLibrary();
+    this.closeSheet();
+  }
+
+  private remember(item: FileItem): void {
+    this.recent = [item, ...this.recent.filter((other: FileItem): boolean => other.path !== item.path)].slice(0, 60);
+    this.saveLibrary();
+  }
+
+  private forget(item: FileItem): void {
+    this.favorites = this.favorites.filter((other: FileItem): boolean =>
+      other.path !== item.path && !(item.directory && other.path.startsWith(item.path)));
+    this.recent = this.recent.filter((other: FileItem): boolean =>
+      other.path !== item.path && !(item.directory && other.path.startsWith(item.path)));
+    this.saveLibrary();
+  }
+
+  private relocateLocal(item: FileItem, newPath: string): void {
+    const remap = (other: FileItem): FileItem => {
+      if (other.path === item.path || (item.directory && other.path.startsWith(item.path))) {
+        const path = newPath + other.path.slice(item.path.length);
+        const name = path.replace(/\/+$/, '').split('/').pop() ?? other.name;
+        return { name: name, path: path, directory: other.directory,
+          size: other.size, modified: other.modified, mime: other.mime };
+      }
+      return other;
+    };
+    this.favorites = this.favorites.map(remap);
+    this.recent = this.recent.map(remap);
+    this.saveLibrary();
   }
 
   private async load(path: string, probing: boolean = false): Promise<void> {
@@ -277,6 +542,7 @@ struct Index {
       }
       this.path = path;
       this.files = result;
+      this.library = 'folder';
       this.selection = [];
       this.ready = true;
     } catch (error) {
@@ -284,10 +550,15 @@ struct Index {
         return;
       }
       if (error instanceof ApiError && error.status === 401) {
+        const shouldResume = this.ready && this.rememberLogin && !probing;
         this.ready = false;
         this.password = '';
         this.otp = '';
         this.status = probing ? '' : '请登录后继续。';
+        if (shouldResume) {
+          this.busy = false;
+          await this.resumeLogin();
+        }
       } else if (probing && error instanceof ApiError && error.status === 403) {
         this.status = '';
       } else {
@@ -307,10 +578,30 @@ struct Index {
     this.busy = true;
     this.status = '';
     try {
-      await this.service.login(this.username.trim(), this.password, this.otp.trim());
+      const user = this.username.trim();
+      const secret = this.password;
+      const otp = this.otp.trim();
+      const remember = this.rememberLogin;
+      await this.service.login(user, secret, otp);
+      this.restoreLibrary(user);
       this.password = '';
       this.otp = '';
       await this.load('/');
+      if (this.ready) {
+        try {
+          if (remember) {
+            const saved: SavedLogin = {
+              origin: this.serverOrigin, username: user, password: secret, session: this.service.session(),
+              otpRequired: !!otp
+            };
+            await writeLogin(saved);
+          } else {
+            await clearLogin();
+          }
+        } catch {
+          this.status = '登录成功，但无法更新本机记住的登录信息。';
+        }
+      }
     } catch (error) {
       this.status = this.explain(error as Error);
     } finally {
@@ -319,8 +610,15 @@ struct Index {
   }
 
   private async signOut(): Promise<void> {
-    if (this.transfer || this.busy) {
+    if (this.transfer || this.busy || this.editorBusy) {
       this.status = '请等待当前操作结束。';
+      return;
+    }
+    try {
+      await clearLogin();
+    } catch {
+      this.status = '无法移除本机保存的登录，请稍后重试。';
+      this.closeSheet();
       return;
     }
     try {
@@ -335,6 +633,11 @@ struct Index {
     this.clipboard = [];
     this.clipboardCount = 0;
     this.history = [];
+    this.favorites = [];
+    this.recent = [];
+    this.results = [];
+    this.libraryKey = '';
+    this.useLibrary('folder');
     this.path = '/';
     this.filter = '';
     this.status = '';
@@ -343,20 +646,9 @@ struct Index {
   }
 
   private visible(): FileItem[] {
-    const term = this.filter.trim().toLowerCase();
-    return this.files.filter((item: FileItem): boolean => item.name.toLowerCase().includes(term))
-      .sort((a: FileItem, b: FileItem): number => {
-        if (a.directory !== b.directory) {
-          return a.directory ? -1 : 1;
-        }
-        if (this.sort === '最新') {
-          return b.modified.localeCompare(a.modified) || a.name.localeCompare(b.name);
-        }
-        if (this.sort === '大小') {
-          return b.size - a.size || a.name.localeCompare(b.name);
-        }
-        return a.name.localeCompare(b.name, 'zh');
-      });
+    const term = this.library === 'search' && this.filter.trim() === this.searched ? '' : this.filter;
+    return displayFiles(this.itemsInView(), term, this.kind,
+      this.library === 'recent' ? '访问顺序' : this.sort, this.reversed);
   }
 
   private toggle(item: FileItem): void {
@@ -365,15 +657,17 @@ struct Index {
   }
 
   private chosen(): FileItem[] {
-    return this.files.filter((item: FileItem): boolean => this.selection.includes(item.path));
+    return this.itemsInView().filter((item: FileItem): boolean => this.selection.includes(item.path));
   }
 
   private openItem(item: FileItem): void {
     if (this.selection.length) {
       this.toggle(item);
     } else if (item.directory) {
+      this.remember(item);
       this.load(item.path);
     } else {
+      this.remember(item);
       this.showDetails(item);
     }
   }
@@ -389,6 +683,17 @@ struct Index {
   }
 
   private closeSheet(): void {
+    if (this.editorBusy) {
+      return;
+    }
+    if (this.sheet === 'editor' && this.editorText !== this.editorOriginal) {
+      this.sheet = 'discard-edit';
+      return;
+    }
+    if (this.sheet === 'discard-edit') {
+      this.sheet = 'editor';
+      return;
+    }
     this.sheet = '';
     this.preview = '';
     if (this.previewPath) {
@@ -407,6 +712,89 @@ struct Index {
     this.field = value;
     this.title = title;
     this.sheet = kind;
+    this.status = '';
+  }
+
+  private showArchive(items: FileItem[]): void {
+    if (!items.length) {
+      return;
+    }
+    this.archiveItems = items;
+    this.showForm('archive', '压缩为 ZIP', items.length === 1 ?
+      items[0].name + '.zip' : '新建压缩包.zip');
+  }
+
+  private async applyArchive(): Promise<void> {
+    const name = this.field.trim();
+    if (!name || name === '.' || name === '..' || /[\/\\\u0000-\u001f]/.test(name)) {
+      this.status = '请输入有效的名称。';
+      return;
+    }
+    if (this.editorBusy) {
+      return;
+    }
+    const extract = this.sheet === 'extract';
+    const item = this.active;
+    const folder = extract && item ? parentPath(item.path) : this.path;
+    const target = extract || /\.zip$/i.test(name) ? name : name + '.zip';
+    this.editorBusy = true;
+    this.status = '';
+    try {
+      const existing = await this.service.list(folder);
+      if (existing.some((entry: FileItem): boolean => entry.name === target)) {
+        this.status = '目标位置已有同名文件或文件夹。';
+        return;
+      }
+      if (extract && item) {
+        await this.service.extract(item, childPath(folder, target, true));
+      } else {
+        await this.service.archive(this.archiveItems, childPath(folder, target));
+      }
+      this.editorBusy = false;
+      this.closeSheet();
+      await this.load(folder);
+      this.status = (extract ? '已解压到 ' : '已创建 ') + target;
+    } catch (error) {
+      this.status = this.explain(error as Error);
+    } finally {
+      this.editorBusy = false;
+    }
+  }
+
+  private beginEdit(item: FileItem): void {
+    if (!this.previewTextReady) {
+      return;
+    }
+    this.active = item;
+    this.editorText = this.editorOriginal;
+    this.editorNote = '';
+    this.editorReady = true;
+    this.sheet = 'editor';
+  }
+
+  private async saveEdit(): Promise<void> {
+    const item = this.active;
+    if (!item || !this.editorReady || this.editorBusy) {
+      return;
+    }
+    const value = this.editorText;
+    this.editorBusy = true;
+    this.editorNote = '';
+    try {
+      if (await this.service.previewText(item) !== this.editorOriginal) {
+        this.editorNote = '服务器中的文件已更改。请复制你的修改，再重新打开文件。';
+        return;
+      }
+      await this.service.saveText(item, value);
+      this.editorOriginal = value;
+      this.preview = value || '空文件';
+      this.sheet = 'preview';
+      this.status = '文本已保存。';
+    } catch (error) {
+      this.editorNote = this.explain(error as Error);
+    } finally {
+      this.editorBusy = false;
+    }
   }
 
   private async applyName(): Promise<void> {
@@ -423,7 +811,9 @@ struct Index {
       if (mode === 'new') {
         await this.service.createFolder(childPath(folder, name, true));
       } else if (active && name !== active.name) {
-        await this.service.move([active], [childPath(parentPath(active.path), name, active.directory)], 'rename');
+        const newPath = childPath(parentPath(active.path), name, active.directory);
+        await this.service.move([active], [newPath], 'rename');
+        this.relocateLocal(active, newPath);
       }
       await this.load(folder);
     } catch (error) {
@@ -446,6 +836,7 @@ struct Index {
     for (const item of items) {
       try {
         await this.service.remove(item);
+        this.forget(item);
       } catch (error) {
         failures++;
         reason = this.explain(error as Error);
@@ -478,6 +869,9 @@ struct Index {
     }
     try {
       await this.service.move(items, targets, this.clipboardAction);
+      if (this.clipboardAction === 'move') {
+        items.forEach((item: FileItem, index: number) => { this.relocateLocal(item, targets[index]); });
+      }
       this.clipboard = [];
       this.clipboardCount = 0;
       await this.load(folder);
@@ -519,8 +913,13 @@ struct Index {
     return control;
   }
 
-  private finishTransfer(label: string, detail: string, finished: boolean): void {
-    this.history = [{ id: ++this.sequence, label: label, detail: detail, finished: finished }, ...this.history];
+  private finishTransfer(label: string, detail: string, finished: boolean, retry?: FileItem[]): void {
+    const row: HistoryRow = {
+      id: ++this.sequence, label: label, detail: detail, finished: finished, retry: retry,
+      date: new Date().toLocaleString('zh-CN')
+    };
+    this.history = [row, ...this.history].slice(0, 60);
+    this.saveLibrary();
     this.transfer = undefined;
     this.transferLabel = '';
     this.fraction = 0;
@@ -623,7 +1022,7 @@ struct Index {
       this.selection = [];
     } catch (error) {
       const detail = control.cancelled ? '已取消下载。' : this.explain(error as Error);
-      this.finishTransfer(label, detail, false);
+      this.finishTransfer(label, detail, false, control.cancelled ? undefined : items.slice(0, 120));
       this.status = detail;
     } finally {
       await fs.unlink(temp).catch(() => {});
@@ -635,12 +1034,15 @@ struct Index {
       return;
     }
     this.preview = '正在加载…';
+    this.previewTextReady = false;
     this.sheet = 'preview';
     if (isText(item)) {
       try {
         const content = await this.service.previewText(item);
         if (this.sheet === 'preview' && this.active?.path === item.path) {
           this.preview = content || '空文件';
+          this.editorOriginal = content;
+          this.previewTextReady = true;
         }
       } catch (error) {
         this.preview = this.explain(error as Error);
@@ -664,11 +1066,6 @@ struct Index {
       this.transfer = undefined;
       this.transferLabel = '';
     }
-  }
-
-  private directoryTitle(): string {
-    const parts = this.path.split('/').filter((part: string): boolean => part.length > 0);
-    return parts.length ? parts[parts.length - 1] : this.serverSource;
   }
 
   private fileMark(item: FileItem): string {
@@ -706,6 +1103,11 @@ struct Index {
           .height(52).backgroundColor(WHITE).fontColor(INK).onChange((value: string) => { this.password = value; })
         TextInput({ placeholder: '双重验证码（如已启用）', text: this.otp }).type(InputType.Number)
           .height(52).backgroundColor(WHITE).fontColor(INK).onChange((value: string) => { this.otp = value; })
+        Row() {
+          Text('记住登录').fontColor(INK).fontSize(14).layoutWeight(1)
+          Toggle({ type: ToggleType.Switch, isOn: this.rememberLogin }).selectedColor(BLUE)
+            .accessibilityText('记住登录').onChange((value: boolean) => { this.rememberLogin = value; })
+        }.width('100%').height(44)
         Button(this.busy ? '正在连接…' : '登录').width('100%').height(52).borderRadius(15)
           .backgroundColor(BLUE).enabled(!this.busy && !!this.serverOrigin && !!this.username.trim() && !!this.password)
           .onClick(() => { this.signIn(); })
@@ -725,13 +1127,16 @@ struct Index {
   @Builder
   heading() {
     Row({ space: 8 }) {
-      Text('文件空间').fontSize(24).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+      Text(this.tab === 'transfers' ? '传输中心' : this.library === 'favorites' ? '收藏' :
+        this.library === 'recent' ? '最近访问' : this.library === 'search' ? '全盘搜索' : '文件')
+        .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
       if (this.pendingUpdate) {
         this.action('打开更新包', () => { this.openUpdate(); }, true)
       } else if (this.offeredUpdate) {
         this.action('发现新版本', () => { this.showUpdates(); })
       }
-      this.action('账户', () => {
+      Button('···').fontSize(24).fontColor(INK).backgroundColor(WHITE).height(44).width(44).padding(0)
+        .accessibilityText('账户和设置').onClick(() => {
         this.title = '账户';
         this.sheet = 'account';
       })
@@ -740,23 +1145,25 @@ struct Index {
 
   @Builder
   fileHeader() {
-    Column({ space: 12 }) {
-      TextInput({ placeholder: '搜索当前目录', text: this.filter }).height(47).borderRadius(13)
-        .backgroundColor('#EAF1FA').fontColor(INK)
-        .onChange((value: string) => { this.filter = value; })
-      Row({ space: 10 }) {
-        if (this.path !== '/') {
-          Button('‹').fontSize(23).fontColor(BLUE).backgroundColor(WHITE).width(42).height(42).padding(0)
-            .accessibilityText('上一级').onClick(() => { this.load(parentPath(this.path)); })
-        }
-        Column({ space: 4 }) {
-          Text(this.directoryTitle()).fontSize(24).fontWeight(FontWeight.Bold).fontColor(INK)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-          Text((this.path === '/' ? '' : this.serverSource + this.path + '  ·  ') + this.files.length + ' 项')
-            .fontSize(12).fontColor(MUTED).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        }.layoutWeight(1)
-        this.action('刷新', () => { this.load(this.path); })
-      }.width('100%').padding({ left: 4, right: 4 })
+    Column({ space: 9 }) {
+      Row({ space: 8 }) {
+        TextInput({ placeholder: this.library === 'folder' ? '搜索当前目录' : '搜索文件', text: this.filter })
+          .height(48).borderRadius(13).backgroundColor('#edf2f9').fontColor(INK).layoutWeight(1)
+          .enterKeyType(EnterKeyType.Search).onChange((value: string) => { this.filter = value; })
+          .onSubmit(() => { this.searchEverywhere(this.filter); })
+        this.action('全盘搜索', () => { this.searchEverywhere(this.filter); })
+      }.width('100%')
+      if (this.library === 'folder') {
+        Scroll() {
+          Row({ space: 5 }) {
+            ForEach(breadcrumbs(this.serverSource, this.path), (crumb: Breadcrumb) => {
+              Button(crumb.name + (crumb.path === this.path ? '' : '  ›')).height(37).fontSize(13)
+                .fontColor(crumb.path === this.path ? INK : BLUE).backgroundColor(WHITE)
+                .padding({ left: 8, right: 8 }).onClick(() => { this.load(crumb.path); })
+            }, (crumb: Breadcrumb): string => crumb.path)
+          }
+        }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+      }
       if (this.selection.length) {
         Row({ space: 7 }) {
           Text('已选 ' + this.selection.length + ' 项').fontColor(INK).fontSize(14).layoutWeight(1)
@@ -766,11 +1173,20 @@ struct Index {
         }.width('100%')
       } else {
         Row({ space: 7 }) {
-          Text('文件').fontColor(MUTED).fontSize(13).fontWeight(FontWeight.Medium).layoutWeight(1)
-          this.action(this.sort + '排序', () => { this.title = '排序'; this.sheet = 'sort'; })
+          if (this.library !== 'recent') {
+            Button(this.sort + ((this.sort === '名称') !== this.reversed ? ' ↑' : ' ↓')).height(41).fontSize(13)
+              .backgroundColor(WHITE).fontColor(MUTED).padding({ left: 8, right: 8 })
+              .onClick(() => { this.title = '排序'; this.sheet = 'sort'; })
+          }
+          Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
+            .fontColor(MUTED).fontSize(12).layoutWeight(1)
+          this.action(this.kind === '全部' ? '筛选' : this.kind, () => { this.title = '文件类型'; this.sheet = 'type'; })
+          Button(this.grid ? '☰' : '▦').height(44).width(41).padding(0).fontSize(21)
+            .backgroundColor(WHITE).fontColor(BLUE).accessibilityText(this.grid ? '切换到列表' : '切换到网格')
+            .onClick(() => { this.grid = !this.grid; this.saveLibrary(); })
         }.width('100%')
       }
-      if (this.clipboardCount) {
+      if (this.clipboardCount && this.library === 'folder') {
         Row({ space: 8 }) {
           Text('待' + (this.clipboardAction === 'move' ? '移动 ' : '复制 ') + this.clipboardCount + ' 项')
             .fontColor(INK).fontSize(14).layoutWeight(1)
@@ -791,8 +1207,33 @@ struct Index {
     } else {
       Text(this.fileMark(item)).width(43).height(44).textAlign(TextAlign.Center)
         .fontSize(10).fontWeight(FontWeight.Bold).fontColor(BLUE)
-        .backgroundColor(PALE_BLUE).borderRadius(12).onClick(() => { this.openItem(item); })
+        .backgroundColor(fileType(item) === '图片' ? '#E2F6EF' :
+          fileType(item) === '压缩包' ? '#FFF1DB' : PALE_BLUE)
+        .borderRadius(12).onClick(() => { this.openItem(item); })
     }
+  }
+
+  @Builder
+  gridCard(item: FileItem) {
+    Column({ space: 6 }) {
+      Row() {
+        this.fileIcon(item)
+        Blank()
+        Button(this.selection.includes(item.path) ? '●' : '○').fontSize(21).fontColor(BLUE)
+          .width(40).height(42).padding(0).backgroundColor(Color.Transparent)
+          .accessibilityText('选择 ' + item.name).onClick(() => { this.toggle(item); })
+      }.width('100%')
+      Text(item.name).fontSize(14).fontColor(INK).fontWeight(FontWeight.Medium)
+        .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        .onClick(() => { this.openItem(item); })
+      Row() {
+        Text(item.directory ? '文件夹' : sizeLabel(item.size)).fontSize(12).fontColor(MUTED).layoutWeight(1)
+        Button('···').height(37).width(37).padding(0).fontSize(19).fontColor(BLUE)
+          .backgroundColor(Color.Transparent).accessibilityText(item.name + ' 的操作')
+          .onClick(() => { this.showDetails(item); })
+      }.width('100%')
+    }.width('100%').height(132).padding({ left: 10, right: 8, top: 7, bottom: 6 })
+      .backgroundColor(this.selection.includes(item.path) ? PALE_BLUE : '#F4F8FD').borderRadius(15)
   }
 
   @Builder
@@ -802,7 +1243,7 @@ struct Index {
       Column({ space: 5 }) {
         Text(item.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        Text((item.directory ? '文件夹' : sizeLabel(item.size)) +
+        Text(this.library !== 'folder' ? parentPath(item.path) : (item.directory ? '文件夹' : sizeLabel(item.size)) +
           (item.modified ? '  ·  ' + item.modified.slice(0, 10) : ''))
           .fontSize(12).fontColor(MUTED).maxLines(1).width('100%')
       }.layoutWeight(1).onClick(() => { this.openItem(item); })
@@ -826,18 +1267,35 @@ struct Index {
       if (this.busy) {
         LoadingProgress().width(32).height(32).color(BLUE).margin({ top: 18 })
       } else if (!this.visible().length) {
-        Text(this.filter ? '没有匹配的文件' : '此文件夹为空').fontColor(MUTED).fontSize(15)
+        Text(this.filter || this.kind !== '全部' ? '没有匹配的文件' :
+          this.library === 'favorites' ? '还没有收藏的文件' : this.library === 'recent' ?
+          '还没有访问记录' : '此文件夹为空').fontColor(MUTED).fontSize(15)
           .margin({ top: 32, bottom: 20 })
       }
       Stack({ alignContent: Alignment.BottomEnd }) {
-        List() {
-          ForEach(this.visible(), (item: FileItem) => {
-            ListItem() { this.fileRow(item) }
-          }, (item: FileItem): string => item.path + '|' + item.modified + '|' + item.size)
-        }.width('100%').height('100%').borderRadius(17).clip(true)
-          .divider({ strokeWidth: 1, color: LINE, startMargin: 17, endMargin: 17 })
-          .contentEndOffset(this.selection.length ? 0 : 69)
-        if (!this.selection.length) {
+        Refresh({ refreshing: $$this.refreshing }) {
+          if (this.grid) {
+            Grid() {
+              ForEach(this.visible(), (item: FileItem) => {
+                GridItem() { this.gridCard(item) }
+              }, (item: FileItem): string => item.path + '|' + item.modified + '|' + item.size)
+            }.width('100%').height('100%').columnsTemplate('1fr 1fr').columnsGap(10).rowsGap(10)
+              .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+              .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+              .padding({ bottom: this.library === 'folder' && !this.selection.length ? 59 : 0 })
+          } else {
+            List() {
+              ForEach(this.visible(), (item: FileItem) => {
+                ListItem() { this.fileRow(item) }
+              }, (item: FileItem): string => item.path + '|' + item.modified + '|' + item.size)
+            }.width('100%').height('100%')
+              .divider({ strokeWidth: 1, color: LINE, startMargin: 58, endMargin: 10 })
+              .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+              .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+              .contentEndOffset(this.library === 'folder' && !this.selection.length ? 69 : 0)
+          }
+        }.width('100%').height('100%').onRefreshing(() => { this.refreshView(); })
+        if (!this.selection.length && this.library === 'folder') {
           Button('＋').fontSize(26).fontColor(WHITE).backgroundColor(BLUE).width(53).height(53).padding(0)
             .type(ButtonType.Circle).accessibilityText('新增文件或文件夹')
             .margin({ right: 12, bottom: 12 }).onClick(() => { this.showAdd(); })
@@ -863,7 +1321,6 @@ struct Index {
   @Builder
   transfersScreen() {
     Column({ space: 14 }) {
-      Text('传输记录').fontSize(28).fontWeight(FontWeight.Bold).fontColor(INK).width('100%')
       if (!this.history.length && !this.transferLabel) {
         Text('暂无传输记录').fontSize(15).fontColor(MUTED).width('100%').margin({ top: 12 })
       }
@@ -873,11 +1330,28 @@ struct Index {
             Column({ space: 5 }) {
               Text(item.label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).width('100%')
               Text(item.detail).fontSize(13).fontColor(item.finished ? MUTED : '#8E3725').width('100%')
+              if (item.date) {
+                Text(item.date).fontSize(12).fontColor(MUTED).width('100%')
+              }
+              if (item.retry?.length) {
+                this.action('重试下载', () => { this.download(item.retry ?? []); })
+              }
             }.padding(13).width('100%').borderRadius(13).backgroundColor(WHITE)
           }
         }, (item: HistoryRow): string => String(item.id))
       }.layoutWeight(1).width('100%')
     }.width('100%').layoutWeight(1).padding({ left: 20, right: 20, top: 10 })
+  }
+
+  @Builder
+  bottomTab(text: string, mark: string, selected: boolean, run: () => void) {
+    Column({ space: 2 }) {
+      Text(mark).fontSize(22).fontColor(selected ? BLUE : MUTED)
+      Text(text).fontSize(12).fontColor(selected ? BLUE : MUTED)
+        .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
+    }.height(50).layoutWeight(1).justifyContent(FlexAlign.Center)
+      .borderRadius(12).backgroundColor(selected ? PALE_BLUE : WHITE)
+      .accessibilityText(text).onClick(run)
   }
 
   @Builder
@@ -893,15 +1367,23 @@ struct Index {
             .accessibilityText('关闭提示').onClick(() => { this.status = ''; })
         }.width('100%').padding({ left: 12, right: 3 }).backgroundColor(PALE_BLUE).borderRadius(12)
       }
-      Row({ space: 10 }) {
-        Button('文件').layoutWeight(1).height(44).borderRadius(13)
-          .backgroundColor(this.tab === 'files' ? BLUE : WHITE)
-          .fontColor(this.tab === 'files' ? WHITE : BLUE).onClick(() => { this.tab = 'files'; })
-        Button('传输').layoutWeight(1).height(44).borderRadius(13)
-          .backgroundColor(this.tab === 'transfers' ? BLUE : WHITE)
-          .fontColor(this.tab === 'transfers' ? WHITE : BLUE).onClick(() => { this.tab = 'transfers'; })
+      Row({ space: 4 }) {
+        this.bottomTab('文件', '▤', this.tab === 'files' && this.library === 'folder', () => {
+          this.tab = 'files';
+          this.useLibrary('folder');
+        })
+        this.bottomTab('收藏', '☆', this.tab === 'files' && this.library === 'favorites', () => {
+          this.tab = 'files';
+          this.useLibrary('favorites');
+        })
+        this.bottomTab('最近', '◷', this.tab === 'files' && this.library === 'recent', () => {
+          this.tab = 'files';
+          this.useLibrary('recent');
+        })
+        this.bottomTab('传输', '⇅', this.tab === 'transfers', () => { this.tab = 'transfers'; })
       }.width('100%')
-    }.padding({ left: 18, right: 18, top: 8, bottom: 12 }).width('100%')
+    }.padding({ left: 14, right: 14, top: 6, bottom: 9 }).width('100%')
+      .border({ width: { top: 1 }, color: LINE })
   }
 
   @Builder
@@ -916,6 +1398,20 @@ struct Index {
         this.action('预览', () => { this.showPreview(item); })
       }
       this.action('重命名', () => { this.showForm('rename', '重命名', item.name); })
+    }.width('100%')
+    Row({ space: 8 }) {
+      this.action(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
+        () => { this.favorite(item); })
+      if (this.library !== 'folder') {
+        this.action('所在目录', () => { this.closeSheet(); this.load(parentPath(item.path)); })
+      }
+      if (!item.directory && isArchive(item.name)) {
+        this.action('解压', () => {
+          this.showForm('extract', '解压到同级目录', item.name.replace(/\.(zip|tar\.gz|tgz)$/i, '') + '-解压');
+        })
+      } else {
+        this.action('压缩', () => { this.showArchive([item]); })
+      }
     }.width('100%')
     Row({ space: 8 }) {
       this.action('复制', () => { this.stage([item], 'copy'); })
@@ -939,7 +1435,20 @@ struct Index {
         } else if (this.sheet === 'sort') {
           Row({ space: 8 }) {
             ForEach(['名称', '最新', '大小'], (option: string) => {
-              this.action(option, () => { this.sort = option; this.closeSheet(); }, this.sort === option)
+              this.action(option, () => {
+                this.sort = option; this.saveLibrary(); this.closeSheet();
+              }, this.sort === option)
+            })
+          }.width('100%')
+          this.action(this.reversed ? '切回默认顺序' : '反转排列顺序', () => {
+            this.reversed = !this.reversed; this.saveLibrary(); this.closeSheet();
+          })
+        } else if (this.sheet === 'type') {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+            ForEach(FILE_TYPES, (kind: string) => {
+              this.action(kind, () => {
+                this.kind = kind; this.selection = []; this.closeSheet();
+              }, this.kind === kind)
             })
           }.width('100%')
         } else if (this.sheet === 'add') {
@@ -948,7 +1457,7 @@ struct Index {
             this.action('新建文件夹', () => { this.showForm('new', '新建文件夹'); })
           }.width('100%')
         } else if (this.sheet === 'batch') {
-          Row({ space: 8 }) {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             this.action('全选当前结果', () => {
               this.selection = this.visible().map((item: FileItem): string => item.path);
               this.closeSheet();
@@ -956,14 +1465,23 @@ struct Index {
             this.action('复制', () => { this.stage(this.chosen(), 'copy'); })
             this.action('移动', () => { this.stage(this.chosen(), 'move'); })
             this.action('删除', () => { this.askDelete(this.chosen()); })
+            this.action('压缩', () => { this.showArchive(this.chosen()); })
           }.width('100%')
-        } else if (this.sheet === 'new' || this.sheet === 'rename') {
+        } else if (this.sheet === 'new' || this.sheet === 'rename' || this.sheet === 'archive' ||
+          this.sheet === 'extract') {
           TextInput({ placeholder: '名称', text: this.field }).height(49).backgroundColor(WHITE)
             .fontColor(INK).onChange((value: string) => { this.field = value; })
           if (this.status) {
             Text(this.status).fontSize(13).fontColor('#8E3725').width('100%')
           }
-          this.action('确定', () => { this.applyName(); }, true)
+          Button(this.editorBusy ? '正在处理…' : '确定').height(44).backgroundColor(BLUE).fontColor(WHITE)
+            .enabled(!this.editorBusy).onClick(() => {
+              if (this.sheet === 'archive' || this.sheet === 'extract') {
+                this.applyArchive();
+              } else {
+                this.applyName();
+              }
+            })
         } else if (this.sheet === 'delete') {
           Text('该操作会删除服务器上的文件。').fontSize(14).fontColor(MUTED).width('100%')
           Button('确认删除').backgroundColor('#8E3725').fontColor(WHITE).height(44)
@@ -1021,6 +1539,25 @@ struct Index {
                 .width('100%').copyOption(CopyOptions.LocalDevice)
             }.width('100%').constraintSize({ maxHeight: 330 }).align(Alignment.TopStart)
           }
+          if (this.previewTextReady && this.active) {
+            this.action('编辑文本', () => { if (this.active) { this.beginEdit(this.active); } }, true)
+          }
+        } else if (this.sheet === 'editor') {
+          TextArea({ text: this.editorText, placeholder: '输入文本' }).width('100%').height(230)
+            .fontFamily('monospace').fontSize(14).backgroundColor(WHITE).fontColor(INK)
+            .onChange((value: string) => { this.editorText = value; })
+          if (this.editorNote) {
+            Text(this.editorNote).fontSize(13).fontColor('#8E3725').width('100%')
+          }
+          Button(this.editorBusy ? '保存中…' : '保存到服务器').backgroundColor(BLUE).fontColor(WHITE)
+            .enabled(!this.editorBusy && this.editorText !== this.editorOriginal)
+            .onClick(() => { this.saveEdit(); })
+        } else if (this.sheet === 'discard-edit') {
+          Text('还有未保存的修改。').fontSize(14).fontColor(MUTED).width('100%')
+          Row({ space: 8 }) {
+            this.action('继续编辑', () => { this.sheet = 'editor'; }, true)
+            this.action('放弃修改', () => { this.editorText = this.editorOriginal; this.sheet = 'preview'; })
+          }.width('100%')
         }
       }.width('100%').constraintSize({ maxWidth: 520 }).padding({ left: 18, right: 18, top: 17, bottom: 24 })
         .backgroundColor(PAPER).borderRadius({ topLeft: 24, topRight: 24 })
@@ -1045,6 +1582,6 @@ struct Index {
       if (this.sheet) {
         this.modalSurface()
       }
-    }.width('100%').height('100%').backgroundColor(PAPER)
+    }.width('100%').height('100%').backgroundColor(WHITE)
   }
 }
