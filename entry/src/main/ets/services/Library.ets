@@ -11,6 +11,20 @@ export function isArchive(name: string): boolean {
   return /\.(zip|tar\.gz|tgz)$/i.test(name);
 }
 
+export function nameParts(name: string): string[] {
+  const compound = name.match(/\.(?:tar\.gz|tar\.bz2|tar\.xz)$/i);
+  const dot = compound ? name.length - compound[0].length : name.lastIndexOf('.');
+  if (dot <= 0 || name.length - dot > 12) {
+    return [name, ''];
+  }
+  return [name.slice(0, dot), name.slice(dot)];
+}
+
+export function availableName(name: string, number: number): string {
+  const parts = nameParts(name);
+  return parts[0] + ' (' + number + ')' + parts[1];
+}
+
 export function fileType(item: FileItem): string {
   if (item.directory) {
     return '文件夹';

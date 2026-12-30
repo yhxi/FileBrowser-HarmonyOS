@@ -1,10 +1,12 @@
-import { common } from '@kit.AbilityKit';
-import { preferences } from '@kit.ArkData';
+import { common, Want, wantConstant } from '@kit.AbilityKit';
+import { preferences, uniformTypeDescriptor } from '@kit.ArkData';
 import { LengthMetrics } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, parentPath } from '../services/FileService';
 import { UpdatePackage, UpdateService } from '../services/UpdateService';
-import { Breadcrumb, FILE_TYPES, breadcrumbs, displayFiles, fileType, isArchive } from '../services/Library';
+import { Breadcrumb, FILE_TYPES, availableName, breadcrumbs, displayFiles, fileType, isArchive, nameParts } from '../services/Library';
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 
 const INK = '#142842';
@@ -45,6 +47,39 @@ interface HistoryRow {
   finished: boolean;
   date?: string;
   retry?: FileItem[];
+  upload?: UploadJob;
+}
+
+interface UploadJob {
+  uri: string;
+  name: string;
+  folder: string;
+}
+
+interface UploadEntry {
+  id: number;
+  job: UploadJob;
+  state: string;
+  progress: number;
+}
+
+interface BrowseSnapshot {
+  library: string;
+  path: string;
+  filter: string;
+  kind: string;
+  sort: string;
+  reversed: boolean;
+  grid: boolean;
+  searched: string;
+  results: FileItem[];
+  files: FileItem[];
+  offset: number;
+}
+
+interface CachedDirectory {
+  path: string;
+  files: FileItem[];
 }
 
 interface LocalLibrary {
@@ -54,6 +89,7 @@ interface LocalLibrary {
   grid: boolean;
   sort: string;
   reversed: boolean;
+  cached?: CachedDirectory;
 }
 
 interface ServerSettings {
@@ -71,8 +107,15 @@ struct Index {
   private clipboard: FileItem[] = [];
   private clipboardAction: string = 'copy';
   private active?: FileItem;
-  private overwriteUri: string = '';
-  private overwritePath: string = '';
+  private conflictResolve?: (choice: string) => void;
+  private conflictChoiceAll: string = '';
+  private browseStack: BrowseSnapshot[] = [];
+  private cachedDirectory?: CachedDirectory;
+  private listScroller: Scroller = new Scroller();
+  private gridScroller: Scroller = new Scroller();
+  private pdfController: pdfViewManager.PdfController = new pdfViewManager.PdfController();
+  private previewSequence: number = 0;
+  private previewHandedOff: boolean = false;
   private previewPath: string = '';
   private pendingDelete: FileItem[] = [];
   private settings?: preferences.Preferences;
@@ -130,9 +173,17 @@ struct Index {
   @State testing: boolean = false;
   @State testPassed: boolean = false;
   @State showOtp: boolean = false;
+  @State selecting: boolean = false;
+  @State previewPdf: boolean = false;
+  @State uploadQueue: UploadEntry[] = [];
+  @State conflictAll: boolean = false;
+  @State conflictName: string = '';
+  @State folderError: string = '';
+  @State failedPath: string = '';
 
   aboutToAppear(): void {
     this.initialize();
+    this.cleanOldDocuments();
   }
 
   private async initialize(): Promise<void> {
@@ -216,7 +267,7 @@ struct Index {
         this.service.resumeSession(saved.session);
         try {
           await this.service.renewSession();
-          await this.load('/');
+          await this.load(this.cachedDirectory?.path ?? '/');
           if (this.ready) {
             saved.session = this.service.session();
             await writeLogin(saved).catch(() => {});
@@ -237,7 +288,15 @@ struct Index {
         await this.signIn();
       }
     } catch (error) {
-      this.status = this.explain(error as Error);
+      if (this.cachedDirectory && this.isNetworkError(error as Error)) {
+        this.path = this.cachedDirectory.path;
+        this.files = this.cachedDirectory.files;
+        this.ready = true;
+        this.failedPath = this.path;
+        this.folderError = '连接中断，显示上次载入的文件。';
+      } else {
+        this.status = this.explain(error as Error);
+      }
     } finally {
       this.busy = false;
     }
@@ -365,8 +424,12 @@ struct Index {
       this.tab = 'files';
       return true;
     }
-    if (this.selection.length > 0) {
-      this.selection = [];
+    if (this.selecting) {
+      this.endSelection();
+      return true;
+    }
+    if (this.ready && this.browseStack.length) {
+      this.restoreBrowse();
       return true;
     }
     if (this.library !== 'folder') {
@@ -384,6 +447,62 @@ struct Index {
     return error.message || '无法连接文件服务，请检查手机上的 Tailscale 连接。';
   }
 
+  private isNetworkError(error: Error): boolean {
+    return error instanceof ApiError ? error.status >= 500 :
+      !(error instanceof SyntaxError) && /network|connect|resolve|timeout|timed out|receive|网络|连接|超时/i.test(error.message);
+  }
+
+  private captureBrowse(): BrowseSnapshot {
+    let offset = 0;
+    try {
+      offset = (this.grid ? this.gridScroller : this.listScroller).currentOffset().yOffset;
+    } catch {
+      // There may be no mounted scroller before the first folder loads.
+    }
+    return { library: this.library, path: this.path, filter: this.filter, kind: this.kind,
+      sort: this.sort, reversed: this.reversed, grid: this.grid, searched: this.searched,
+      results: this.results, files: this.files, offset: Math.max(0, offset) };
+  }
+
+  private async browse(path: string): Promise<void> {
+    if ((this.library === 'folder' && path === this.path) || this.busy) {
+      return;
+    }
+    const previous = this.captureBrowse();
+    await this.load(path);
+    if (this.ready && this.library === 'folder' && this.path === path && !this.folderError) {
+      this.browseStack = [...this.browseStack.slice(-19), previous];
+    }
+  }
+
+  private restoreBrowse(): void {
+    const previous = this.browseStack.pop();
+    if (!previous) {
+      return;
+    }
+    const version = ++this.loadVersion;
+    this.busy = false;
+    this.status = '';
+    this.folderError = '';
+    this.failedPath = '';
+    this.library = previous.library;
+    this.path = previous.path;
+    this.filter = previous.filter;
+    this.kind = previous.kind;
+    this.sort = previous.sort;
+    this.reversed = previous.reversed;
+    this.grid = previous.grid;
+    this.results = previous.results;
+    this.searched = previous.searched;
+    this.files = previous.files;
+    this.endSelection();
+    setTimeout(() => {
+      if (version === this.loadVersion) {
+        (this.grid ? this.gridScroller : this.listScroller).scrollTo({ xOffset: 0, yOffset: previous.offset });
+      }
+    }, 80);
+  }
+
   private restoreLibrary(user: string): void {
     this.libraryKey = 'library:' + JSON.stringify([this.serverOrigin, this.serverSource, user]);
     this.favorites = [];
@@ -392,6 +511,8 @@ struct Index {
     this.grid = false;
     this.sort = '名称';
     this.reversed = false;
+    this.cachedDirectory = undefined;
+    this.browseStack = [];
     try {
       const saved = this.settings?.getSync(this.libraryKey, '') as string;
       if (saved) {
@@ -402,6 +523,7 @@ struct Index {
         this.grid = data.grid ?? false;
         this.sort = data.sort ?? '名称';
         this.reversed = data.reversed ?? false;
+        this.cachedDirectory = data.cached;
         this.sequence = Math.max(this.sequence, this.history[0]?.id ?? 0);
       }
     } catch {
@@ -416,7 +538,7 @@ struct Index {
     }
     const data: LocalLibrary = {
       favorites: this.favorites, recent: this.recent, history: this.history,
-      grid: this.grid, sort: this.sort, reversed: this.reversed
+      grid: this.grid, sort: this.sort, reversed: this.reversed, cached: this.cachedDirectory
     };
     try {
       store.putSync(this.libraryKey, JSON.stringify(data));
@@ -435,8 +557,11 @@ struct Index {
       this.filter = '';
     }
     this.library = mode;
-    this.selection = [];
+    this.endSelection();
     this.kind = '全部';
+    this.folderError = '';
+    this.failedPath = '';
+    this.browseStack = [];
   }
 
   private itemsInView(): FileItem[] {
@@ -455,7 +580,14 @@ struct Index {
       return;
     }
     this.tab = 'files';
-    this.useLibrary('search');
+    if (this.library !== 'search') {
+      const previous = this.captureBrowse();
+      const trail = [...this.browseStack.slice(-19), previous];
+      this.useLibrary('search');
+      this.browseStack = trail;
+    } else {
+      this.endSelection();
+    }
     this.filter = term;
     this.searched = term;
     this.results = [];
@@ -575,6 +707,8 @@ struct Index {
     const version = ++this.loadVersion;
     this.busy = true;
     this.status = '';
+    this.folderError = '';
+    this.failedPath = '';
     try {
       const result = await this.service.list(path);
       if (version !== this.loadVersion) {
@@ -586,8 +720,10 @@ struct Index {
       this.path = path;
       this.files = result;
       this.library = 'folder';
-      this.selection = [];
+      this.endSelection();
+      this.cachedDirectory = { path: path, files: result.slice(0, 600) };
       this.ready = true;
+      this.saveLibrary();
     } catch (error) {
       if (version !== this.loadVersion) {
         return;
@@ -604,8 +740,28 @@ struct Index {
         }
       } else if (probing && error instanceof ApiError && error.status === 403) {
         this.status = '';
+      } else if (this.ready || (this.cachedDirectory && this.isNetworkError(error as Error))) {
+        if (!this.ready && this.cachedDirectory) {
+          this.path = this.cachedDirectory.path;
+          this.files = this.cachedDirectory.files;
+          this.ready = true;
+        }
+        this.failedPath = path;
+        if (error instanceof ApiError && error.status === 403) {
+          this.folderError = '没有权限读取这个文件夹。';
+          if (this.path === path) {
+            this.files = [];
+            this.cachedDirectory = undefined;
+            this.saveLibrary();
+          }
+        } else if (this.isNetworkError(error as Error)) {
+          this.folderError = this.files.length ? '连接中断，显示上次载入的文件。' : '无法连接服务器。';
+        } else {
+          this.folderError = this.explain(error as Error);
+        }
       } else {
-        this.status = probing ? '无法连接文件服务，请检查手机上的 Tailscale 连接。' : this.explain(error as Error);
+        this.status = this.isNetworkError(error as Error) ? '无法连接文件服务器，请检查网络。' :
+          this.explain(error as Error);
       }
     } finally {
       if (version === this.loadVersion) {
@@ -715,8 +871,14 @@ struct Index {
   }
 
   private toggle(item: FileItem): void {
+    this.selecting = true;
     this.selection = this.selection.includes(item.path) ?
       this.selection.filter((path: string): boolean => path !== item.path) : [...this.selection, item.path];
+  }
+
+  private endSelection(): void {
+    this.selecting = false;
+    this.selection = [];
   }
 
   private chosen(): FileItem[] {
@@ -724,19 +886,19 @@ struct Index {
   }
 
   private openItem(item: FileItem): void {
-    if (this.selection.length) {
+    if (this.selecting) {
       this.toggle(item);
     } else if (item.directory) {
       this.remember(item);
-      this.load(item.path);
+      this.browse(item.path);
     } else {
       this.remember(item);
-      this.showDetails(item);
+      this.showPreview(item);
     }
   }
 
   private showDetails(item: FileItem): void {
-    if (this.selection.length) {
+    if (this.selecting) {
       this.toggle(item);
       return;
     }
@@ -746,6 +908,11 @@ struct Index {
   }
 
   private closeSheet(): void {
+    if (this.sheet === 'upload-conflict') {
+      this.conflictAll = false;
+      this.resolveConflict('skip');
+      return;
+    }
     if (this.editorBusy) {
       return;
     }
@@ -758,11 +925,23 @@ struct Index {
       return;
     }
     this.sheet = '';
+    this.previewSequence++;
     this.preview = '';
+    if (this.previewPdf) {
+      this.previewPdf = false;
+      try {
+        this.pdfController.releaseDocument();
+      } catch {
+        // The viewer may already have released its document.
+      }
+    }
     if (this.previewPath) {
-      fs.unlink(this.previewPath).catch(() => {});
+      if (!this.previewHandedOff) {
+        this.removeTempDocument(this.previewPath);
+      }
       this.previewPath = '';
       this.previewUri = '';
+      this.previewHandedOff = false;
     }
   }
 
@@ -910,7 +1089,7 @@ struct Index {
     this.clipboard = items;
     this.clipboardCount = items.length;
     this.clipboardAction = action;
-    this.selection = [];
+    this.endSelection();
     this.closeSheet();
     this.status = '';
   }
@@ -973,76 +1152,193 @@ struct Index {
     return control;
   }
 
-  private finishTransfer(label: string, detail: string, finished: boolean, retry?: FileItem[]): void {
+  private appendHistory(label: string, detail: string, finished: boolean, retry?: FileItem[], upload?: UploadJob): void {
     const row: HistoryRow = {
-      id: ++this.sequence, label: label, detail: detail, finished: finished, retry: retry,
+      id: ++this.sequence, label: label, detail: detail, finished: finished, retry: retry, upload: upload,
       date: new Date().toLocaleString('zh-CN')
     };
-    this.history = [row, ...this.history].slice(0, 60);
+    this.history = [row, ...this.history].slice(0, 160);
     this.saveLibrary();
+  }
+
+  private finishTransfer(label: string, detail: string, finished: boolean, retry?: FileItem[]): void {
+    this.appendHistory(label, detail, finished, retry);
+    this.endTransfer();
+  }
+
+  private endTransfer(): void {
     this.transfer = undefined;
     this.transferLabel = '';
     this.fraction = 0;
   }
 
-  private async uploadFiles(uris: string[], folder: string): Promise<void> {
-    const label = '上传 ' + uris.length + ' 项';
-    const control = this.beginTransfer(label);
-    let succeeded = 0;
-    let failed = 0;
-    let reason = '';
-    for (let index = 0; index < uris.length && !control.cancelled; index++) {
-      const uri = uris[index];
-      const name = new fileUri.FileUri(uri).name;
-      const destination = childPath(folder, name);
-      this.transferLabel = '上传 · ' + name;
+  private cancelTransfer(): void {
+    this.transfer?.cancel();
+    if (this.conflictResolve) {
+      this.resolveConflict('cancel');
+    }
+  }
+
+  private resolveConflict(choice: string): void {
+    const resolve = this.conflictResolve;
+    this.conflictResolve = undefined;
+    if (this.conflictAll && choice !== 'cancel') {
+      this.conflictChoiceAll = choice;
+    }
+    this.sheet = '';
+    resolve?.(choice);
+  }
+
+  private waitForConflict(name: string): Promise<string> {
+    if (this.conflictChoiceAll) {
+      return Promise.resolve(this.conflictChoiceAll);
+    }
+    this.title = '已有同名文件';
+    this.conflictName = name;
+    this.conflictAll = false;
+    this.sheet = 'upload-conflict';
+    return new Promise<string>((resolve: (choice: string) => void) => {
+      this.conflictResolve = resolve;
+    });
+  }
+
+  private updateUpload(id: number, state: string, progress: number): void {
+    this.uploadQueue = this.uploadQueue.map((entry: UploadEntry): UploadEntry => entry.id === id ?
+      { id: id, job: entry.job, state: state, progress: progress } : entry);
+  }
+
+  private async uploadOne(job: UploadJob, control: TransferControl,
+    progress: (value: number) => void): Promise<string> {
+    const target = childPath(job.folder, job.name);
+    try {
+      await this.service.upload(job.uri, target, false, control, progress);
+      return job.name;
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status !== 409) {
+        throw error as Error;
+      }
+    }
+    control.check();
+    const choice = await this.waitForConflict(job.name);
+    control.check();
+    if (choice === 'skip' || choice === 'cancel') {
+      return '';
+    }
+    if (choice === 'replace') {
+      await this.service.upload(job.uri, target, true, control, progress);
+      return job.name;
+    }
+    for (let i = 2; i <= 100; i++) {
+      const name = availableName(job.name, i);
       try {
-        await this.service.upload(uri, destination, false, control, (fraction: number) => {
-          this.fraction = (index + fraction) / uris.length;
-        });
-        succeeded++;
+        await this.service.upload(job.uri, childPath(job.folder, name), false, control, progress);
+        return name;
       } catch (error) {
-        if (control.cancelled) {
-          break;
-        }
-        failed++;
-        reason = this.explain(error as Error);
-        if (uris.length === 1 && error instanceof ApiError && error.status === 409) {
-          this.overwriteUri = uri;
-          this.overwritePath = destination;
-          this.title = '覆盖“' + name + '”？';
-          this.sheet = 'overwrite';
+        if (!(error instanceof ApiError) || error.status !== 409) {
+          throw error as Error;
         }
       }
     }
-    if (folder === this.path && succeeded) {
-      await this.load(folder);
-    }
-    const detail = control.cancelled ? '已取消，已上传 ' + succeeded + ' 项。' :
-      (failed ? '已上传 ' + succeeded + ' 项，失败 ' + failed + ' 项。' + reason : '已上传 ' + succeeded + ' 项。');
-    this.finishTransfer(label, detail, !failed && !control.cancelled);
-    this.status = detail;
+    throw new Error('可用的副本名称已用完。');
   }
 
-  private async overwrite(): Promise<void> {
-    this.closeSheet();
-    const name = new fileUri.FileUri(this.overwriteUri).name;
-    const label = '上传 · ' + name;
-    const control = this.beginTransfer(label);
-    try {
-      await this.service.upload(this.overwriteUri, this.overwritePath, true, control,
-        (progress: number) => { this.fraction = progress; });
-      await this.load(this.path);
-      this.finishTransfer(label, '已覆盖并上传。', true);
-      this.status = '已覆盖并上传。';
-    } catch (error) {
-      const detail = control.cancelled ? '已取消上传。' : this.explain(error as Error);
-      this.finishTransfer(label, detail, false);
-      this.status = detail;
-    } finally {
-      this.overwriteUri = '';
-      this.overwritePath = '';
+  private async uploadFiles(uris: string[], folder: string): Promise<void> {
+    const jobs = uris.map((uri: string): UploadJob => ({
+      uri: uri, folder: folder, name: new fileUri.FileUri(uri).name
+    }));
+    await this.runUploads(jobs);
+  }
+
+  private async runUploads(jobs: UploadJob[], retryId?: number): Promise<void> {
+    if (this.transfer || !jobs.length) {
+      return;
     }
+    this.conflictChoiceAll = '';
+    const control = this.beginTransfer('正在准备上传');
+    const entries = jobs.map((job: UploadJob): UploadEntry => ({
+      id: ++this.sequence, job: job, state: '等待上传', progress: 0
+    }));
+    this.uploadQueue = entries;
+    let succeeded = 0;
+    let failed = 0;
+    let skipped = 0;
+    try {
+      for (let index = 0; index < entries.length && !control.cancelled; index++) {
+        const entry = entries[index];
+        const job = entry.job;
+        const label = '上传 · ' + job.name;
+        this.transferLabel = label;
+        this.updateUpload(entry.id, '上传中', 0);
+        let detail = '';
+        let done = false;
+        let retry: UploadJob | undefined;
+        try {
+          const finalName = await this.uploadOne(job, control, (progress: number) => {
+            this.fraction = (index + progress) / jobs.length;
+            this.updateUpload(entry.id, '上传中', progress);
+          });
+          if (finalName) {
+            succeeded++;
+            done = true;
+            detail = finalName === job.name ? '已上传' : '已另存为 ' + finalName;
+          } else {
+            skipped++;
+            detail = '已跳过同名文件';
+          }
+        } catch (error) {
+          if (control.cancelled) {
+            break;
+          }
+          failed++;
+          detail = this.explain(error as Error);
+          retry = job;
+        }
+        this.updateUpload(entry.id, done ? '已完成' : retry ? '失败' : '已跳过', done ? 1 : 0);
+        if (retryId !== undefined) {
+          this.history = this.history.filter((row: HistoryRow): boolean => row.id !== retryId);
+        }
+        this.appendHistory(label, detail, done, undefined, retry);
+      }
+      if (succeeded && this.library === 'folder' && jobs.some((job: UploadJob) => job.folder === this.path)) {
+        await this.load(this.path);
+      }
+      this.status = (control.cancelled ? '已取消剩余上传。' : '') + '已上传 ' + succeeded +
+        ' 项，跳过 ' + skipped + ' 项，失败 ' + failed + ' 项。';
+    } finally {
+      this.uploadQueue = [];
+      this.conflictChoiceAll = '';
+      this.endTransfer();
+    }
+  }
+
+  private async retryUpload(row: HistoryRow): Promise<void> {
+    if (!row.upload || this.transfer) {
+      return;
+    }
+    let job = row.upload;
+    try {
+      const input = await fs.open(job.uri, fs.OpenMode.READ_ONLY);
+      await fs.close(input);
+    } catch {
+      this.status = '本地文件的授权已失效，请重新选择“' + job.name + '”。';
+      try {
+        const options = new picker.DocumentSelectOptions();
+        options.maxSelectNumber = 1;
+        const selected = await this.makePicker().select(options);
+        if (!selected.length) {
+          return;
+        }
+        if (new fileUri.FileUri(selected[0]).name !== job.name) {
+          this.status = '请选择原来的文件“' + job.name + '”。';
+          return;
+        }
+        job = { uri: selected[0], name: job.name, folder: job.folder };
+      } catch (error) {
+        this.status = this.explain(error as Error);
+        return;
+      }
+    }
+    await this.runUploads([job], row.id);
   }
 
   private temporary(): string {
@@ -1079,7 +1375,7 @@ struct Index {
       }
       this.finishTransfer(label, '已保存到所选位置。', true);
       this.status = '已保存 ' + name;
-      this.selection = [];
+      this.endSelection();
     } catch (error) {
       const detail = control.cancelled ? '已取消下载。' : this.explain(error as Error);
       this.finishTransfer(label, detail, false, control.cancelled ? undefined : items.slice(0, 120));
@@ -1089,43 +1385,172 @@ struct Index {
     }
   }
 
+  private previewFormat(item: FileItem): string {
+    if (item.size <= 1024 * 1024 && isText(item)) {
+      return 'text';
+    }
+    if (item.size <= 32 * 1024 * 1024 && (item.mime === 'application/pdf' || /\.pdf$/i.test(item.name))) {
+      return 'pdf';
+    }
+    if (item.size <= 20 * 1024 * 1024 && /\.(png|jpe?g|gif|webp|bmp|heic)$/i.test(item.name)) {
+      return 'image';
+    }
+    return '';
+  }
+
+  private async tempDocument(item: FileItem): Promise<string> {
+    const directory = this.temporary();
+    await fs.mkdir(directory);
+    const name = item.name.replace(/[\/\\\u0000-\u001f]/g, '_');
+    return directory + '/' + (name && name !== '.' && name !== '..' ? name : '文件');
+  }
+
+  private async removeTempDocument(path: string): Promise<void> {
+    await fs.unlink(path).catch(() => {});
+    await fs.rmdir(parentPath(path)).catch(() => {});
+  }
+
+  private async cleanOldDocuments(): Promise<void> {
+    try {
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const entries = await fs.listFile(context.cacheDir);
+      for (const name of entries) {
+        const stamp = /^transfer-(\d+)-\d+$/.exec(name);
+        if (stamp && Date.now() - Number(stamp[1]) > 24 * 60 * 60 * 1000) {
+          const path = context.cacheDir + '/' + name;
+          if ((await fs.stat(path)).isDirectory()) {
+            await fs.rmdir(path).catch(() => {});
+          } else {
+            await fs.unlink(path).catch(() => {});
+          }
+        }
+      }
+    } catch {
+      // The cache is optional and can also be reclaimed by the system.
+    }
+  }
+
   private async showPreview(item: FileItem): Promise<void> {
     if (this.transfer) {
       return;
     }
+    this.closeSheet();
+    const ticket = ++this.previewSequence;
+    this.active = item;
+    this.title = item.name;
     this.preview = '正在加载…';
     this.previewTextReady = false;
     this.sheet = 'preview';
-    if (isText(item)) {
+    const format = this.previewFormat(item);
+    if (!format) {
+      this.preview = '此文件可下载，或交给手机上的其他应用打开。';
+      return;
+    }
+    if (format === 'text') {
       try {
         const content = await this.service.previewText(item);
-        if (this.sheet === 'preview' && this.active?.path === item.path) {
+        if (ticket === this.previewSequence && this.sheet === 'preview') {
           this.preview = content || '空文件';
           this.editorOriginal = content;
           this.previewTextReady = true;
         }
       } catch (error) {
-        this.preview = this.explain(error as Error);
+        if (ticket === this.previewSequence && this.sheet === 'preview') {
+          this.preview = this.explain(error as Error);
+        }
       }
       return;
     }
-    const temp = this.temporary() + '.' + (item.name.match(/\.(png|jpe?g|gif|webp|bmp)$/i)?.[1] ?? 'jpg');
-    const control = this.beginTransfer('预览 · ' + item.name);
+    const control = this.beginTransfer('加载预览 · ' + item.name);
+    let temp = '';
     try {
+      temp = await this.tempDocument(item);
       await this.service.download([item], temp, control, (progress: number) => { this.fraction = progress; });
-      if (this.sheet === 'preview' && this.active?.path === item.path) {
-        this.previewPath = temp;
-        this.previewUri = fileUri.getUriFromPath(temp);
-      } else {
-        await fs.unlink(temp).catch(() => {});
+      if (ticket !== this.previewSequence || this.sheet !== 'preview') {
+        return;
       }
+      if (format === 'pdf') {
+        const result = await this.pdfController.loadDocument(temp);
+        if (ticket !== this.previewSequence || this.sheet !== 'preview') {
+          this.pdfController.releaseDocument();
+          return;
+        }
+        if (result !== pdfService.ParseResult.PARSE_SUCCESS) {
+          this.pdfController.releaseDocument();
+          this.preview = result === pdfService.ParseResult.PARSE_ERROR_PASSWORD ?
+            '这份 PDF 需要密码，请使用其他应用打开。' : '无法预览这份 PDF，请使用其他应用打开。';
+          return;
+        }
+        this.previewPdf = true;
+      } else {
+        this.previewUri = fileUri.getUriFromPath(temp);
+      }
+      this.previewPath = temp;
+      temp = '';
     } catch (error) {
-      this.preview = control.cancelled ? '已取消。' : this.explain(error as Error);
-      await fs.unlink(temp).catch(() => {});
+      if (ticket === this.previewSequence && this.sheet === 'preview') {
+        this.preview = control.cancelled ? '已取消加载。' : this.explain(error as Error);
+      }
     } finally {
-      this.transfer = undefined;
-      this.transferLabel = '';
+      this.endTransfer();
+      if (temp) {
+        await this.removeTempDocument(temp);
+      }
     }
+  }
+
+  private async openWith(item: FileItem): Promise<void> {
+    if (item.directory || this.transfer) {
+      return;
+    }
+    const reusable = this.sheet === 'preview' && this.active?.path === item.path ? this.previewPath : '';
+    const control = this.beginTransfer('正在准备 · ' + item.name);
+    let path = reusable;
+    let handedOff = false;
+    try {
+      if (!path) {
+        path = await this.tempDocument(item);
+        await this.service.download([item], path, control, (progress: number) => { this.fraction = progress; });
+      }
+      control.check();
+      const suffix = nameParts(item.name)[1];
+      const want: Want = {
+        action: 'ohos.want.action.viewData',
+        uri: fileUri.getUriFromPath(path),
+        flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+        parameters: { 'ohos.ability.params.showDefaultPicker': true }
+      };
+      if (suffix) {
+        try {
+          const type = uniformTypeDescriptor.getUniformDataTypeByFilenameExtension(suffix);
+          if (type && !type.startsWith('flex.')) {
+            want.type = type;
+          }
+        } catch {
+          // The file picker can infer a handler from the file URI.
+        }
+      }
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      await context.startAbility(want);
+      handedOff = true;
+      if (this.previewPath === path) {
+        this.previewHandedOff = true;
+      }
+    } catch {
+      this.status = control.cancelled ? '已取消打开。' : '无法用其他应用打开。请先下载，或确认已安装能读取该格式的应用。';
+    } finally {
+      this.endTransfer();
+      if (path && !reusable && !handedOff) {
+        await this.removeTempDocument(path);
+      }
+    }
+  }
+
+  private copyName(item: FileItem): void {
+    const value = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, item.name);
+    pasteboard.getSystemPasteboard().setData(value).then(() => {
+      this.status = '已复制文件名。';
+    }).catch(() => { this.status = '无法复制文件名。'; });
   }
 
   @Builder
@@ -1198,7 +1623,7 @@ struct Index {
       Column({ space: 12 }) {
         Row({ space: 10 }) {
           Image($r('app.media.ui_brand')).width(40).height(40)
-          Text('登录 File').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK)
+          Text('登录文件空间').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK)
         }.width('100%').margin({ bottom: 16 })
         TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(51).borderRadius(12)
           .type(InputType.URL).backgroundColor(WHITE).fontColor(INK).border({ width: 1, color: LINE })
@@ -1270,7 +1695,7 @@ struct Index {
         if (this.tab === 'files') {
           Row({ space: 7 }) {
             Image($r('app.media.ui_brand')).width(29).height(29)
-            Text('File').fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
+            Text('文件空间').fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
           }.layoutWeight(1)
         } else {
           Text('传输中心').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
@@ -1281,10 +1706,11 @@ struct Index {
       if (this.tab === 'files') {
         Row({ space: 9 }) {
           Image($r('app.media.ui_search')).width(18).height(18)
-          TextInput({ placeholder: '搜索文件', text: this.filter }).height(40).layoutWeight(1)
+          TextInput({ placeholder: this.library === 'folder' ? '搜索当前文件夹' :
+            this.library === 'search' ? '搜索全部文件' : '搜索当前列表', text: this.filter }).height(40).layoutWeight(1)
             .backgroundColor(Color.Transparent).fontColor(INK).padding(0)
             .enterKeyType(EnterKeyType.Search).onChange((value: string) => { this.filter = value; })
-            .onSubmit(() => { this.searchEverywhere(this.filter); })
+            .onSubmit(() => { if (this.library === 'search') { this.searchEverywhere(this.filter); } })
         }.width('100%').height(42).padding({ left: 13, right: 12 }).borderRadius(15).backgroundColor(PAPER)
       }
     }.width('100%').backgroundColor(WHITE).padding({ left: 13, right: 13, top: 7, bottom: 9 })
@@ -1305,14 +1731,18 @@ struct Index {
         }, this.kind !== '全部')
         this.iconButton($r('app.media.ui_refresh'), '刷新', () => { this.refreshView(); })
       }.width('100%')
-      if (this.selection.length) {
-        Row({ space: 7 }) {
-          Text('已选 ' + this.selection.length + ' 项').fontColor(INK).fontSize(13).layoutWeight(1)
-          this.action('下载', () => { this.download(this.chosen()); }, true)
-          this.action('更多', () => { this.title = '批量操作'; this.sheet = 'batch'; })
-          this.action('取消', () => { this.selection = []; })
+      if (this.filter.trim() && this.library !== 'search') {
+        Row({ space: 8 }) {
+          Text('当前结果 ' + this.visible().length + ' 项').fontSize(12).fontColor(MUTED).layoutWeight(1)
+          this.action('搜索全部文件', () => { this.searchEverywhere(this.filter); })
         }.width('100%')
-      } else if (this.library === 'folder') {
+      }
+      if (this.kind !== '全部') {
+        Button(this.kind + '  ×').fontSize(12).fontColor(BLUE).height(32).backgroundColor(PALE_BLUE)
+          .accessibilityText('清除' + this.kind + '筛选')
+          .onClick(() => { this.kind = '全部'; this.endSelection(); })
+      }
+      if (!this.selecting && this.library === 'folder') {
         Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(7) } }) {
           this.toolButton($r('app.media.ui_upload'), '上传', () => { this.selectUploads(); }, true)
           this.toolButton($r('app.media.ui_folder_add'), '新建文件夹', () => { this.showForm('new', '新建文件夹'); })
@@ -1326,7 +1756,7 @@ struct Index {
             ForEach(breadcrumbs('全部文件', this.path), (crumb: Breadcrumb) => {
               Button(crumb.name + (crumb.path === this.path ? '' : '  ›')).height(35).fontSize(12)
                 .fontColor(crumb.path === this.path ? INK : BLUE).backgroundColor(WHITE)
-                .padding({ left: 5, right: 5 }).onClick(() => { this.load(crumb.path); })
+                .padding({ left: 5, right: 5 }).onClick(() => { this.browse(crumb.path); })
             }, (crumb: Breadcrumb): string => crumb.path)
           }
         }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
@@ -1340,7 +1770,9 @@ struct Index {
         }.width('100%')
       }
       Row({ space: FILE_COLUMN_GAP }) {
-        this.selectBox(this.allVisibleSelected(), '全选当前结果', () => { this.selectVisible(); })
+        if (this.selecting) {
+          this.selectBox(this.allVisibleSelected(), '全选当前结果', () => { this.selectVisible(); })
+        }
         if (this.grid) {
           if (this.library === 'recent') {
             Text('按访问顺序').fontSize(12).fontColor(MUTED).height(38).layoutWeight(1)
@@ -1361,8 +1793,10 @@ struct Index {
               .width(FILE_SIZE_WIDTH).fontSize(12).fontColor(MUTED).height(38).textAlign(TextAlign.End)
               .accessibilityText('按大小排序').onClick(() => { this.sortBy('大小'); })
           }
-          Row().width(FILE_MENU_WIDTH)
         }
+        Button(this.selecting ? '完成' : '选择').height(34).fontSize(11).fontColor(BLUE)
+          .width(FILE_MENU_WIDTH + 4).padding(0).backgroundColor(Color.Transparent)
+          .onClick(() => { if (this.selecting) { this.endSelection(); } else { this.selecting = true; } })
       }.width('100%').height(38).padding({ right: 3 }).borderRadius(9).backgroundColor(PAPER)
     }.width('100%').padding({ left: 12, right: 12, top: 12, bottom: 4 })
   }
@@ -1393,11 +1827,11 @@ struct Index {
       Row() {
         this.fileIcon(item)
         Blank()
-        this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
+        if (this.selecting) {
+          this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
+        }
       }.width('100%')
-      Text(item.name).fontSize(14).fontColor(INK).fontWeight(FontWeight.Medium)
-        .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-        .onClick(() => { this.openItem(item); })
+      this.fileName(item)
       Row() {
         Text(item.directory ? '文件夹' : sizeLabel(item.size)).fontSize(12).fontColor(MUTED).layoutWeight(1)
         Button() {
@@ -1408,22 +1842,34 @@ struct Index {
       }.width('100%')
     }.width('100%').height(132).padding({ left: 10, right: 8, top: 7, bottom: 6 })
       .backgroundColor(this.selection.includes(item.path) ? PALE_BLUE : '#F4F8FD').borderRadius(15)
+      .gesture(LongPressGesture().onAction(() => { this.toggle(item); }))
+  }
+
+  @Builder
+  fileName(item: FileItem) {
+    Row({ space: 0 }) {
+      Text(nameParts(item.name)[0]).fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+        .maxLines(2).flexShrink(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      if (nameParts(item.name)[1]) {
+        Text(nameParts(item.name)[1]).fontSize(12).fontColor(MUTED).maxLines(1)
+      }
+    }.width('100%').accessibilityText(item.name).onClick(() => { this.openItem(item); })
   }
 
   @Builder
   fileRow(item: FileItem) {
     Row({ space: FILE_COLUMN_GAP }) {
-      this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
+      if (this.selecting) {
+        this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
+      }
       this.fileIcon(item)
       Column({ space: 4 }) {
-        Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
-          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        this.fileName(item)
         if (this.library !== 'folder') {
           Text(parentPath(item.path)).fontSize(11).fontColor(MUTED).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
         }
-      }.layoutWeight(1).onClick(() => { this.openItem(item); })
-        .gesture(LongPressGesture().onAction(() => { this.showDetails(item); }))
+      }.layoutWeight(1).gesture(LongPressGesture().onAction(() => { this.toggle(item); }))
       Text(item.directory ? '—' : sizeLabel(item.size)).width(FILE_SIZE_WIDTH).fontSize(11).fontColor(MUTED)
         .textAlign(TextAlign.End).maxLines(1)
       Button() {
@@ -1438,18 +1884,28 @@ struct Index {
   fileScreen() {
     Column() {
       this.fileHeader()
-      if (this.busy) {
+      if (this.folderError) {
+        Row({ space: 8 }) {
+          Text(this.folderError).fontSize(13).fontColor(INK).layoutWeight(1)
+          this.action('重试', () => {
+            if (this.failedPath === this.path) { this.refreshView(); } else { this.browse(this.failedPath); }
+          })
+        }.width('100%').padding({ left: 13, right: 13, top: 4, bottom: 4 }).backgroundColor(PALE_BLUE)
+      } else if (this.busy && !this.itemsInView().length) {
         LoadingProgress().width(32).height(32).color(BLUE).margin({ top: 18 })
       } else if (!this.visible().length) {
         Text(this.filter || this.kind !== '全部' ? '没有匹配的文件' :
           this.library === 'favorites' ? '还没有收藏的文件' : this.library === 'recent' ?
           '还没有访问记录' : '此文件夹为空').fontColor(MUTED).fontSize(15)
           .margin({ top: 32, bottom: 20 })
+        if (this.library === 'folder' && !this.filter && this.kind === '全部') {
+          this.action('上传文件', () => { this.selectUploads(); }, true)
+        }
       }
       Stack({ alignContent: Alignment.BottomEnd }) {
         Refresh({ refreshing: $$this.refreshing }) {
           if (this.grid) {
-            Grid() {
+            Grid(this.gridScroller) {
               ForEach(this.visible(), (item: FileItem) => {
                 GridItem() { this.gridCard(item) }
               }, (item: FileItem): string => item.path + '|' + item.modified + '|' + item.size)
@@ -1457,7 +1913,7 @@ struct Index {
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
               .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
           } else {
-            List() {
+            List({ scroller: this.listScroller }) {
               ForEach(this.visible(), (item: FileItem) => {
                 ListItem() { this.fileRow(item) }
               }, (item: FileItem): string => item.path + '|' + item.modified + '|' + item.size)
@@ -1479,7 +1935,7 @@ struct Index {
         Text(this.transferLabel).fontSize(13).fontColor(INK).layoutWeight(1)
           .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         Button('取消').fontSize(12).height(30).fontColor(BLUE).backgroundColor(WHITE)
-          .onClick(() => { this.transfer?.cancel(); })
+          .onClick(() => { this.cancelTransfer(); })
       }.width('100%')
       Progress({ value: this.fraction * 100, total: 100, type: ProgressType.Linear }).color(BLUE)
         .backgroundColor(LINE).width('100%')
@@ -1493,6 +1949,15 @@ struct Index {
         Text('暂无传输记录').fontSize(15).fontColor(MUTED).width('100%').margin({ top: 12 })
       }
       List({ space: 8 }) {
+        ForEach(this.uploadQueue, (entry: UploadEntry) => {
+          ListItem() {
+            Column({ space: 6 }) {
+              Text(entry.job.name).fontSize(15).fontColor(INK).width('100%')
+              Text(entry.state + (entry.state === '上传中' ? ' · ' + Math.round(entry.progress * 100) + '%' : ''))
+                .fontSize(12).fontColor(MUTED).width('100%')
+            }.padding(12).width('100%').borderRadius(13).backgroundColor(WHITE)
+          }
+        }, (entry: UploadEntry): string => String(entry.id) + '|' + entry.state + '|' + Math.floor(entry.progress * 100))
         ForEach(this.history, (item: HistoryRow) => {
           ListItem() {
             Column({ space: 5 }) {
@@ -1503,6 +1968,9 @@ struct Index {
               }
               if (item.retry?.length) {
                 this.action('重试下载', () => { this.download(item.retry ?? []); })
+              }
+              if (item.upload) {
+                this.action('重试上传', () => { this.retryUpload(item); })
               }
             }.padding(13).width('100%').borderRadius(13).backgroundColor(WHITE)
           }
@@ -1595,7 +2063,19 @@ struct Index {
             .accessibilityText('关闭提示').onClick(() => { this.status = ''; })
         }.width('100%').padding({ left: 12, right: 3 }).backgroundColor(PALE_BLUE).borderRadius(12)
       }
-      if (this.tab === 'files') {
+      if (this.tab === 'files' && this.selecting) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(5) } }) {
+          Text('已选 ' + this.selection.length + ' 项').fontSize(12).fontColor(MUTED)
+            .height(44).margin({ right: 2 })
+          if (this.selection.length) {
+            this.action('下载', () => { this.download(this.chosen()); }, true)
+            this.action('移动', () => { this.stage(this.chosen(), 'move'); this.endSelection(); })
+            this.action('删除', () => { this.askDelete(this.chosen()); })
+            this.action('更多', () => { this.title = '批量操作'; this.sheet = 'batch'; })
+          }
+          this.action('取消', () => { this.endSelection(); })
+        }.width('100%')
+      } else if (this.tab === 'files') {
         Row() {
           Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
             .fontSize(12).fontColor(MUTED).layoutWeight(1)
@@ -1613,12 +2093,16 @@ struct Index {
       .fontSize(13).fontColor(MUTED).width('100%')
     Row({ space: 8 }) {
       this.action('下载', () => { this.download([item]); }, true)
-      if (!item.directory && item.size <= 1024 * 1024 && isText(item)) {
-        this.action('预览', () => { this.showPreview(item); })
-      } else if (/\.(png|jpe?g|gif|webp|bmp)$/i.test(item.name) && item.size <= 20 * 1024 * 1024) {
+      if (!item.directory && this.previewFormat(item)) {
         this.action('预览', () => { this.showPreview(item); })
       }
       this.action('重命名', () => { this.showForm('rename', '重命名', item.name); })
+    }.width('100%')
+    Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(6) } }) {
+      this.action('复制文件名', () => { this.copyName(item); this.closeSheet(); })
+      if (!item.directory) {
+        this.action('用其他应用打开', () => { this.openWith(item); })
+      }
     }.width('100%')
     Row({ space: 8 }) {
       this.action(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
@@ -1668,7 +2152,7 @@ struct Index {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             ForEach(FILE_TYPES, (kind: string) => {
               this.action(kind, () => {
-                this.kind = kind; this.selection = []; this.closeSheet();
+                this.kind = kind; this.endSelection(); this.closeSheet();
               }, this.kind === kind)
             })
           }.width('100%')
@@ -1702,9 +2186,21 @@ struct Index {
           Text('该操作会删除服务器上的文件。').fontSize(14).fontColor(MUTED).width('100%')
           Button('确认删除').backgroundColor('#8E3725').fontColor(WHITE).height(44)
             .onClick(() => { this.remove(); })
-        } else if (this.sheet === 'overwrite') {
-          Text('上传的新文件将替换服务器上的同名文件。').fontSize(14).fontColor(MUTED).width('100%')
-          this.action('确认覆盖', () => { this.overwrite(); }, true)
+        } else if (this.sheet === 'upload-conflict') {
+          Text(this.conflictName).fontSize(15).fontColor(INK).width('100%')
+            .maxLines(3).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (this.uploadQueue.length > 1) {
+            Row({ space: 10 }) {
+              Toggle({ type: ToggleType.Switch, isOn: this.conflictAll })
+                .onChange((value: boolean) => { this.conflictAll = value; })
+              Text('应用到本批次其他同名文件').fontSize(13).fontColor(MUTED).layoutWeight(1)
+            }.width('100%')
+          }
+          Row({ space: 8 }) {
+            this.action('跳过', () => { this.resolveConflict('skip'); })
+            this.action('保留两份', () => { this.resolveConflict('keep'); }, true)
+            this.action('覆盖', () => { this.resolveConflict('replace'); })
+          }.width('100%')
         } else if (this.sheet === 'navigation') {
           this.settingsRow('全部文件', '', () => {
             this.tab = 'files'; this.useLibrary('folder'); this.closeSheet();
@@ -1741,7 +2237,9 @@ struct Index {
             Text(this.updateNote).fontSize(13).fontColor(MUTED).width('100%')
           }
         } else if (this.sheet === 'preview') {
-          if (this.previewUri) {
+          if (this.previewPdf) {
+            PdfView({ controller: this.pdfController }).width('100%').height('55%')
+          } else if (this.previewUri) {
             Image(this.previewUri).objectFit(ImageFit.Contain).width('100%').height(330)
           } else {
             Scroll() {
@@ -1749,8 +2247,18 @@ struct Index {
                 .width('100%').copyOption(CopyOptions.LocalDevice)
             }.width('100%').constraintSize({ maxHeight: 330 }).align(Alignment.TopStart)
           }
-          if (this.previewTextReady && this.active) {
-            this.action('编辑文本', () => { if (this.active) { this.beginEdit(this.active); } }, true)
+          if (this.active) {
+            Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(7) } }) {
+              this.action('下载', () => { if (this.active) { this.download([this.active]); } }, true)
+              this.action('用其他应用打开', () => { if (this.active) { this.openWith(this.active); } })
+              this.action('更多', () => {
+                const item = this.active;
+                if (item && !this.transfer) { this.closeSheet(); this.showDetails(item); }
+              })
+              if (this.previewTextReady) {
+                this.action('编辑文本', () => { if (this.active) { this.beginEdit(this.active); } })
+              }
+            }.width('100%')
           }
         } else if (this.sheet === 'editor') {
           TextArea({ text: this.editorText, placeholder: '输入文本' }).width('100%').height(230)
