@@ -80,6 +80,43 @@ export class ApiError extends Error {
   }
 }
 
+export function temporaryFileError(error: Error): boolean {
+  if (error instanceof ApiError) {
+    return temporaryServerStatus(error.status);
+  }
+  return /network|connect|resolve|timeout|timed out|receive|网络|连接|超时/i.test(error.message) ||
+    [2300005, 2300006, 2300007, 2300028, 2300055, 2300056].includes((error as TransferNetworkError).code);
+}
+
+function temporaryServerStatus(status: number): boolean {
+  return [500, 502, 503, 504].includes(status);
+}
+
+interface TransferNetworkError extends Error {
+  code: number;
+}
+
+export function describeFileError(error: Error, authenticated: boolean): string {
+  if (error instanceof ApiError) {
+    if (error.status === 401 && authenticated) {
+      return '登录会话已过期，请重新登录后再试。';
+    }
+    if (temporaryServerStatus(error.status)) {
+      return '文件服务器暂时不可用，请稍后重试。';
+    }
+  } else if (temporaryFileError(error)) {
+    const code = (error as TransferNetworkError).code;
+    if (code === 2300006 || /resolve/i.test(error.message)) {
+      return '无法解析服务器地址，请检查网络和服务器地址。';
+    }
+    if (code === 2300028 || /timeout|timed out/i.test(error.message)) {
+      return '连接文件服务器超时，请检查网络后重试。';
+    }
+    return '无法连接文件服务器，请检查网络后重试。';
+  }
+  return error.message || '文件操作失败，请重试。';
+}
+
 export function childPath(parent: string, name: string, directory: boolean = false): string {
   return parent.replace(/\/+$/, '') + '/' + name + (directory ? '/' : '');
 }
@@ -163,10 +200,8 @@ export class FileService {
   }
 
   private async request(method: http.RequestMethod, route: string, headers: Record<string, string> = {},
-    body?: string | ArrayBuffer, transfer?: TransferControl): Promise<http.HttpResponse> {
-    if (transfer) {
-      transfer.check();
-    }
+    body?: string | ArrayBuffer, transfer?: TransferControl, sent?: (bytes: number) => void): Promise<http.HttpResponse> {
+    await transfer?.waitUntilActive();
     if (this.cookie) {
       headers['Cookie'] = this.cookie;
     }
@@ -175,18 +210,23 @@ export class FileService {
       transfer.request = handle;
     }
     try {
-      const result = await handle.request(this.server + route, {
+      if (sent) {
+        handle.on('dataSendProgress', (info: http.DataSendProgressInfo) => { sent(info.sendSize); });
+      }
+      const response = handle.request(this.server + route, {
         method: method, header: headers, extraData: body, expectDataType: http.HttpDataType.STRING,
         usingCache: false, connectTimeout: 10000, readTimeout: 60000
       });
+      const result = transfer ? await transfer.untilInterrupted(response) : await response;
       transfer?.check();
       checkStatus(result.responseCode);
       return result;
     } finally {
       if (transfer) {
-        transfer.request = undefined;
+        transfer.releaseRequest(handle);
+      } else {
+        handle.destroy();
       }
-      handle.destroy();
     }
   }
 
@@ -344,32 +384,63 @@ export class FileService {
   }
 
   async upload(uri: string, path: string, replace: boolean, transfer: TransferControl,
-    progress: (fraction: number) => void): Promise<void> {
+    progress: (fraction: number) => void, bytesChanged?: (done: number, total: number) => void): Promise<void> {
+    await transfer.waitUntilActive();
     await this.renewIfNeeded();
+    try {
+      await this.uploadAttempt(uri, path, replace, transfer, progress, bytesChanged);
+    } catch (error) {
+      if (!(error instanceof RestartUpload)) {
+        throw error as Error;
+      }
+      await this.uploadAttempt(uri, path, replace, transfer, progress, bytesChanged);
+    }
+  }
+
+  private async uploadAttempt(uri: string, path: string, replace: boolean, transfer: TransferControl,
+    progress: (fraction: number) => void, bytesChanged?: (done: number, total: number) => void): Promise<void> {
+    await transfer.waitUntilActive();
     const input = await fs.open(uri, fs.OpenMode.READ_ONLY);
     try {
       const total = (await fs.stat(input.fd)).size;
+      bytesChanged?.(0, total);
+      progress(0);
       const route = this.fileRoute(path) + '&override=' + String(replace);
       const block = 2 * 1024 * 1024;
       if (total <= block) {
         const bytes = await this.readExactly(input.fd, total);
         await this.request(http.RequestMethod.POST, route, { 'Content-Type': 'application/octet-stream' },
-          bytes, transfer);
+          bytes, transfer, (sent: number) => { bytesChanged?.(Math.min(sent, total), total); });
+        bytesChanged?.(total, total);
         progress(1);
         return;
       }
       const session = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
+      const generation = transfer.pauses;
       for (let offset = 0; offset < total;) {
-        transfer.check();
         const bytes = await this.readExactly(input.fd, Math.min(block, total - offset));
+        await transfer.waitUntilActive();
+        if (generation !== transfer.pauses) {
+          throw new RestartUpload();
+        }
         const headers: Record<string, string> = {
           'Content-Type': 'application/octet-stream',
           'X-File-Chunk-Offset': String(offset),
           'X-File-Total-Size': String(total),
           'X-File-Upload-Session': session
         };
-        await this.request(http.RequestMethod.POST, route + '&_chunkSeq=' + String(offset), headers, bytes, transfer);
+        try {
+          await this.request(http.RequestMethod.POST, route + '&_chunkSeq=' + String(offset), headers, bytes, transfer,
+            (sent: number) => { bytesChanged?.(offset + Math.min(sent, bytes.byteLength), total); });
+        } catch (error) {
+          if (!transfer.cancelled && generation !== transfer.pauses && offset + bytes.byteLength < total &&
+            !(error instanceof ApiError)) {
+            throw new RestartUpload();
+          }
+          throw error as Error;
+        }
         offset += bytes.byteLength;
+        bytesChanged?.(offset, total);
         progress(offset / total);
       }
     } finally {
@@ -393,9 +464,29 @@ export class FileService {
   }
 
   async download(items: FileItem[], tempPath: string, transfer: TransferControl,
-    progress: (fraction: number) => void): Promise<void> {
+    progress: (fraction: number) => void, bytesChanged?: (done: number, total: number) => void): Promise<void> {
+    await transfer.waitUntilActive();
     await this.renewIfNeeded();
-    transfer.check();
+    for (;;) {
+      await transfer.waitUntilActive();
+      const generation = transfer.pauses;
+      try {
+        await this.downloadAttempt(items, tempPath, transfer, progress, bytesChanged);
+        return;
+      } catch (error) {
+        if (transfer.cancelled || generation === transfer.pauses ||
+          (transfer.interruptedAt <= generation && !temporaryFileError(error as Error))) {
+          throw error as Error;
+        }
+      }
+    }
+  }
+
+  private async downloadAttempt(items: FileItem[], tempPath: string, transfer: TransferControl,
+    progress: (fraction: number) => void, bytesChanged?: (done: number, total: number) => void): Promise<void> {
+    await transfer.waitUntilActive();
+    progress(0);
+    bytesChanged?.(0, 0);
     const args = items.map((item: FileItem): string => 'file=' + encodeURIComponent(item.path)).join('&');
     const params: Record<string, string> = { 'source': this.source, 'algo': 'zip' };
     const route = '/api/resources/download?' + query(params) + '&' + args;
@@ -404,10 +495,13 @@ export class FileService {
       headers['Cookie'] = this.cookie;
     }
     const output = await fs.open(tempPath, fs.OpenMode.CREATE | fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-    const handle = http.createHttp();
-    transfer.request = handle;
+    let handle: http.HttpRequest | undefined;
     let saveError = false;
     try {
+      await transfer.waitUntilActive();
+      handle = http.createHttp();
+      transfer.request = handle;
+      transfer.interruptOnPause = true;
       handle.on('dataReceive', (bytes: ArrayBuffer): void => {
         if (saveError || transfer.cancelled) {
           return;
@@ -427,14 +521,15 @@ export class FileService {
         }
       });
       handle.on('dataReceiveProgress', (info: http.DataReceiveProgressInfo): void => {
+        bytesChanged?.(info.receiveSize, info.totalSize);
         if (info.totalSize > 0) {
           progress(Math.min(0.99, info.receiveSize / info.totalSize));
         }
       });
-      const response = await handle.requestInStream(this.server + route, {
+      const response = await transfer.untilInterrupted(handle.requestInStream(this.server + route, {
         method: http.RequestMethod.GET, header: headers, usingCache: false,
         connectTimeout: 10000, readTimeout: 30 * 60 * 1000
-      });
+      }));
       transfer.check();
       checkStatus(response);
       if (saveError) {
@@ -442,21 +537,102 @@ export class FileService {
       }
       progress(1);
     } finally {
-      transfer.request = undefined;
-      handle.destroy();
+      transfer.interruptOnPause = false;
+      if (handle) {
+        transfer.releaseRequest(handle);
+      }
       await fs.close(output);
     }
+  }
+}
+
+class RestartUpload extends Error {
+  constructor() {
+    super('上传已暂停，服务器需要重新接收这个文件。请重试。');
   }
 }
 
 export class TransferControl {
   request?: http.HttpRequest;
   cancelled: boolean = false;
+  pauses: number = 0;
+  interruptedAt: number = 0;
+  interruptOnPause: boolean = false;
+  private foreground: boolean = true;
+  private backgroundAllowed: boolean = false;
+  private waiters: (() => void)[] = [];
+  private interrupt?: (error: Error) => void;
+
+  get paused(): boolean {
+    return !this.foreground && !this.backgroundAllowed;
+  }
+
+  setAvailability(foreground: boolean, backgroundAllowed: boolean): void {
+    const wasPaused = this.paused;
+    this.foreground = foreground;
+    this.backgroundAllowed = backgroundAllowed;
+    if (!wasPaused && this.paused) {
+      this.pauses++;
+      const request = this.request;
+      if (request && this.interruptOnPause) {
+        this.interruptedAt = this.pauses;
+        this.interrupt?.(new Error('传输已暂停。'));
+        this.releaseRequest(request);
+      }
+    }
+    this.wake();
+  }
+
+  async waitUntilActive(): Promise<void> {
+    this.check();
+    while (this.paused) {
+      await this.waitForChange();
+      this.check();
+    }
+  }
+
+  async waitUntilForeground(): Promise<void> {
+    this.check();
+    while (!this.foreground) {
+      await this.waitForChange();
+      this.check();
+    }
+  }
+
+  private waitForChange(): Promise<void> {
+    return new Promise<void>((resolve: () => void) => { this.waiters.push(resolve); });
+  }
+
+  private wake(): void {
+    const waiters = this.waiters;
+    this.waiters = [];
+    waiters.forEach((resolve: () => void) => { resolve(); });
+  }
 
   cancel(): void {
     this.cancelled = true;
-    this.request?.destroy();
-    this.request = undefined;
+    this.interrupt?.(new Error('已取消传输。'));
+    const request = this.request;
+    if (request) {
+      this.releaseRequest(request);
+    }
+    this.wake();
+  }
+
+  async untilInterrupted<T>(response: Promise<T>): Promise<T> {
+    const aborted = new Promise<T>((_resolve, reject: (error: Error) => void) => { this.interrupt = reject; });
+    try {
+      return await Promise.race([response, aborted]);
+    } finally {
+      this.interrupt = undefined;
+    }
+  }
+
+  releaseRequest(request: http.HttpRequest): void {
+    if (this.request === request) {
+      this.request = undefined;
+      request.destroy();
+    }
   }
 
   check(): void {

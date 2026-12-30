@@ -3,15 +3,18 @@ import { preferences, uniformTypeDescriptor } from '@kit.ArkData';
 import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
+import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
 import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { systemShare } from '@kit.ShareKit';
-import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, parentPath } from '../services/FileService';
+import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, describeFileError, parentPath,
+  temporaryFileError } from '../services/FileService';
 import { UpdatePackage, UpdateService, releaseNotes } from '../services/UpdateService';
 import { Breadcrumb, FILE_TYPES, availableName, breadcrumbs, displayFiles, fileType, isArchive, nameParts } from '../services/Library';
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 import { DirectorySummary, RenameTarget, TypeCount, buildRenames, fileCsv, filterAdvanced, summarize, validName } from '../services/FileTools';
 import { OfflineEntry, OfflineStore } from '../services/OfflineStore';
+import { TransferRate, historyFailed, publishTransferProgress, startTransferBackground, stopTransferBackground } from '../services/TransferSupport';
 
 const INK = '#142842';
 const MUTED = '#60758B';
@@ -73,6 +76,8 @@ interface HistoryRow {
   date?: string;
   retry?: FileItem[];
   upload?: UploadJob;
+  offline?: FileItem;
+  bytes?: number;
 }
 
 interface UploadJob {
@@ -85,7 +90,6 @@ interface UploadEntry {
   id: number;
   job: UploadJob;
   state: string;
-  progress: number;
 }
 
 interface BrowseSnapshot {
@@ -102,11 +106,18 @@ interface BrowseSnapshot {
   offset: number;
   modifiedDays: number;
   minimumBytes: number;
+  cached: boolean;
 }
 
 interface CachedDirectory {
   path: string;
   files: FileItem[];
+}
+
+interface PdfPosition {
+  path: string;
+  modified: string;
+  page: number;
 }
 
 interface LocalLibrary {
@@ -117,6 +128,7 @@ interface LocalLibrary {
   sort: string;
   reversed: boolean;
   cached?: CachedDirectory;
+  pdfPositions?: PdfPosition[];
 }
 
 interface ServerSettings {
@@ -129,6 +141,25 @@ interface ServerSettings {
 struct Index {
   private service: FileService = new FileService();
   private transfer?: TransferControl;
+  private backgroundOwner?: TransferControl;
+  private backgroundNotification?: backgroundTaskManager.ContinuousTaskNotification;
+  private backgroundActive: boolean = false;
+  private backgroundQueue: Promise<void> = Promise.resolve();
+  private lastTransferNotification: number = 0;
+  private transferRate: TransferRate = new TransferRate();
+  private taskCancelled = (info: backgroundTaskManager.ContinuousTaskCancelInfo): void => {
+    if (this.backgroundNotification?.continuousTaskId === info.id) {
+      this.backgroundNotification = undefined;
+      this.backgroundActive = false;
+      this.onTransferForeground();
+    }
+  };
+  private taskSuspended = (info: backgroundTaskManager.ContinuousTaskSuspendInfo): void => {
+    if (this.backgroundNotification?.continuousTaskId === info.continuousTaskId) {
+      this.backgroundActive = !info.suspendState;
+      this.onTransferForeground();
+    }
+  };
   private loadVersion: number = 0;
   private sequence: number = 0;
   private clipboard: FileItem[] = [];
@@ -149,13 +180,15 @@ struct Index {
   private toolTicket: number = 0;
   private textDestination: string = '/';
   private previewPath: string = '';
-  private pendingDelete: FileItem[] = [];
+  private previewBrowse?: BrowseSnapshot;
+  private pdfPositions: PdfPosition[] = [];
   private settings?: preferences.Preferences;
   private updater?: UpdateService;
   private libraryKey: string = '';
   private archiveItems: FileItem[] = [];
   private editorOriginal: string = '';
 
+  @StorageLink('fileSpaceForeground') @Watch('onTransferForeground') fileSpaceForeground: boolean = true;
   @State ready: boolean = false;
   @State busy: boolean = false;
   @State path: string = '/';
@@ -175,6 +208,11 @@ struct Index {
   @State previewUri: string = '';
   @State clipboardCount: number = 0;
   @State transferLabel: string = '';
+  @State transferPaused: boolean = false;
+  @State transferBytes: number = 0;
+  @State transferTotal: number = 0;
+  @State transferSpeed: number = 0;
+  @State transferGroup: string = 'running';
   @State fraction: number = 0;
   @State history: HistoryRow[] = [];
   @State serverOrigin: string = '';
@@ -213,6 +251,8 @@ struct Index {
   @State conflictAll: boolean = false;
   @State conflictName: string = '';
   @State folderError: string = '';
+  @State cachedListing: boolean = false;
+  @State pendingDelete: FileItem[] = [];
   @State failedPath: string = '';
   @State offlineFiles: OfflineEntry[] = [];
   @State modifiedDays: number = 0;
@@ -229,8 +269,31 @@ struct Index {
   @State pastedText: string = '';
 
   aboutToAppear(): void {
+    try {
+      backgroundTaskManager.on('continuousTaskCancel', this.taskCancelled);
+    } catch {
+      // Cancellation events require API 15.
+    }
+    try {
+      backgroundTaskManager.on('continuousTaskSuspend', this.taskSuspended);
+    } catch {
+      // Suspension events require API 20.
+    }
     this.initialize();
     this.cleanOldDocuments();
+  }
+
+  aboutToDisappear(): void {
+    try {
+      backgroundTaskManager.off('continuousTaskCancel', this.taskCancelled);
+    } catch {
+      // API 12–14 have no cancellation listener to remove.
+    }
+    try {
+      backgroundTaskManager.off('continuousTaskSuspend', this.taskSuspended);
+    } catch {
+      // API 12–19 have no suspension listener to remove.
+    }
   }
 
   private async initialize(): Promise<void> {
@@ -343,7 +406,8 @@ struct Index {
         this.files = this.cachedDirectory.files;
         this.ready = true;
         this.failedPath = this.path;
-        this.folderError = '连接中断，显示上次载入的文件。';
+        this.folderError = this.explain(error as Error);
+        this.cachedListing = true;
       } else {
         this.status = this.explain(error as Error);
       }
@@ -499,12 +563,11 @@ struct Index {
   }
 
   private explain(error: Error): string {
-    return error.message || '无法连接文件服务，请检查手机上的 Tailscale 连接。';
+    return describeFileError(error, this.ready);
   }
 
   private isNetworkError(error: Error): boolean {
-    return error instanceof ApiError ? error.status >= 500 :
-      !(error instanceof SyntaxError) && /network|connect|resolve|timeout|timed out|receive|网络|连接|超时/i.test(error.message);
+    return temporaryFileError(error);
   }
 
   private captureBrowse(): BrowseSnapshot {
@@ -517,7 +580,7 @@ struct Index {
     return { library: this.library, path: this.path, filter: this.filter, kind: this.kind,
       sort: this.sort, reversed: this.reversed, grid: this.grid, searched: this.searched,
       results: this.results, files: this.files, offset: Math.max(0, offset),
-      modifiedDays: this.modifiedDays, minimumBytes: this.minimumBytes };
+      modifiedDays: this.modifiedDays, minimumBytes: this.minimumBytes, cached: this.cachedListing };
   }
 
   private async browse(path: string): Promise<void> {
@@ -540,6 +603,7 @@ struct Index {
     this.busy = false;
     this.status = '';
     this.folderError = '';
+    this.cachedListing = previous.cached;
     this.failedPath = '';
     this.library = previous.library;
     this.path = previous.path;
@@ -570,6 +634,8 @@ struct Index {
     this.sort = '名称';
     this.reversed = false;
     this.cachedDirectory = undefined;
+    this.cachedListing = false;
+    this.pdfPositions = [];
     this.browseStack = [];
     this.offlineFiles = [];
     this.offlineStore = undefined;
@@ -589,6 +655,7 @@ struct Index {
         this.sort = data.sort ?? '名称';
         this.reversed = data.reversed ?? false;
         this.cachedDirectory = data.cached;
+        this.pdfPositions = data.pdfPositions ?? [];
         this.sequence = Math.max(this.sequence, this.history[0]?.id ?? 0);
       }
     } catch {
@@ -603,7 +670,8 @@ struct Index {
     }
     const data: LocalLibrary = {
       favorites: this.favorites, recent: this.recent, history: this.history,
-      grid: this.grid, sort: this.sort, reversed: this.reversed, cached: this.cachedDirectory
+      grid: this.grid, sort: this.sort, reversed: this.reversed, cached: this.cachedDirectory,
+      pdfPositions: this.pdfPositions
     };
     try {
       store.putSync(this.libraryKey, JSON.stringify(data));
@@ -789,6 +857,7 @@ struct Index {
       this.library = 'folder';
       this.endSelection();
       this.cachedDirectory = { path: path, files: result.slice(0, 600) };
+      this.cachedListing = false;
       this.ready = true;
       this.saveLibrary();
     } catch (error) {
@@ -800,7 +869,7 @@ struct Index {
         this.ready = false;
         this.password = '';
         this.otp = '';
-        this.status = probing ? '' : '请登录后继续。';
+        this.status = probing ? '' : '登录会话已过期，请重新登录后再试。';
         if (shouldResume) {
           this.busy = false;
           await this.resumeLogin();
@@ -814,21 +883,22 @@ struct Index {
           this.ready = true;
         }
         this.failedPath = path;
-        if (error instanceof ApiError && error.status === 403) {
-          this.folderError = '没有权限读取这个文件夹。';
+        if (error instanceof ApiError && (error.status === 403 || error.status === 404)) {
+          this.folderError = error.status === 403 ? '没有权限读取这个文件夹。' : '这个文件夹已不存在。';
           if (this.path === path) {
             this.files = [];
             this.cachedDirectory = undefined;
+            this.cachedListing = false;
             this.saveLibrary();
           }
         } else if (this.isNetworkError(error as Error)) {
-          this.folderError = this.files.length ? '连接中断，显示上次载入的文件。' : '无法连接服务器。';
+          this.cachedListing = this.cachedDirectory?.path === this.path;
+          this.folderError = this.explain(error as Error);
         } else {
           this.folderError = this.explain(error as Error);
         }
       } else {
-        this.status = this.isNetworkError(error as Error) ? '无法连接文件服务器，请检查网络。' :
-          this.explain(error as Error);
+        this.status = this.explain(error as Error);
       }
     } finally {
       if (version === this.loadVersion) {
@@ -1005,6 +1075,7 @@ struct Index {
     this.previewSequence++;
     this.preview = '';
     if (this.previewPdf) {
+      this.rememberPdfPage();
       this.previewPdf = false;
       try {
         this.pdfController.releaseDocument();
@@ -1019,6 +1090,36 @@ struct Index {
       this.previewPath = '';
       this.previewUri = '';
       this.previewHandedOff = false;
+    }
+    const browse = this.previewBrowse;
+    this.previewBrowse = undefined;
+    if (browse) {
+      const version = this.loadVersion;
+      setTimeout(() => {
+        if (!this.previewBrowse && this.tab === 'files' && version === this.loadVersion &&
+          this.path === browse.path && this.library === browse.library && this.grid === browse.grid) {
+          (this.grid ? this.gridScroller : this.listScroller).scrollTo({ xOffset: 0, yOffset: browse.offset });
+        }
+      }, 80);
+    }
+  }
+
+  private rememberPdfPage(): void {
+    const item = this.active;
+    if (!item) {
+      return;
+    }
+    try {
+      const page = this.pdfController.getPageIndex();
+      if (page < 0) {
+        return;
+      }
+      const current: PdfPosition = { path: item.path, modified: item.modified, page: page };
+      this.pdfPositions = [current,
+        ...this.pdfPositions.filter((position: PdfPosition): boolean => position.path !== item.path)].slice(0, 80);
+      this.saveLibrary();
+    } catch {
+      // The viewer may already have been released.
     }
   }
 
@@ -1138,13 +1239,20 @@ struct Index {
   }
 
   private askDelete(items: FileItem[]): void {
+    if (!items.length || this.toolBusy) {
+      return;
+    }
     this.pendingDelete = items;
-    this.title = items.length === 1 ? '删除“' + items[0].name + '”？' : '删除 ' + items.length + ' 项？';
+    this.title = '永久删除 ' + items.length + ' 项？';
     this.sheet = 'delete';
   }
 
   private async remove(): Promise<void> {
     const items = this.pendingDelete;
+    if (this.sheet !== 'delete' || !items.length) {
+      return;
+    }
+    this.pendingDelete = [];
     const folder = this.path;
     this.closeSheet();
     let failures = 0;
@@ -1225,28 +1333,120 @@ struct Index {
     this.transfer = control;
     this.transferLabel = label;
     this.fraction = 0;
+    this.resetTransferBytes();
+    this.onTransferForeground();
     this.status = '';
     return control;
   }
 
-  private appendHistory(label: string, detail: string, finished: boolean, retry?: FileItem[], upload?: UploadJob): void {
+  private onTransferForeground(): void {
+    if (!this.fileSpaceForeground && this.previewPdf) {
+      this.rememberPdfPage();
+    }
+    const control = this.transfer;
+    if (!control) {
+      return;
+    }
+    control.setAvailability(this.fileSpaceForeground, this.backgroundOwner === control && this.backgroundActive);
+    if (control.paused !== this.transferPaused) {
+      this.transferRate.reset();
+      this.transferSpeed = 0;
+    }
+    this.transferPaused = control.paused;
+  }
+
+  private prepareBackground(control: TransferControl): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.backgroundQueue = this.backgroundQueue.then(async (): Promise<void> => {
+      if (this.transfer !== control || control.cancelled || !this.fileSpaceForeground) {
+        return;
+      }
+      this.backgroundOwner = control;
+      try {
+        this.backgroundNotification = await startTransferBackground(context);
+        this.backgroundActive = true;
+        this.lastTransferNotification = 0;
+      } catch {
+        this.backgroundActive = false;
+      }
+      this.onTransferForeground();
+    });
+    return this.backgroundQueue;
+  }
+
+  private releaseBackground(control: TransferControl): Promise<void> {
+    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
+    this.backgroundQueue = this.backgroundQueue.then(async (): Promise<void> => {
+      if (this.backgroundOwner !== control) {
+        return;
+      }
+      const registered = this.backgroundNotification !== undefined;
+      this.backgroundOwner = undefined;
+      this.backgroundNotification = undefined;
+      this.backgroundActive = false;
+      this.onTransferForeground();
+      if (registered) {
+        await stopTransferBackground(context).catch(() => {});
+      }
+    });
+    return this.backgroundQueue;
+  }
+
+  private resetTransferBytes(): void {
+    this.transferBytes = 0;
+    this.transferTotal = 0;
+    this.transferSpeed = 0;
+    this.transferRate.reset();
+  }
+
+  private updateTransferBytes(done: number, total: number): void {
+    this.transferBytes = done;
+    this.transferTotal = total;
+    if (!this.transferPaused) {
+      this.transferSpeed = this.transferRate.sample(done);
+    }
+    const notice = this.backgroundNotification;
+    const now = Date.now();
+    if (notice && this.backgroundActive && done > 0 && now - this.lastTransferNotification >= 1500) {
+      this.lastTransferNotification = now;
+      const percent = total > 0 ? Math.min(99, Math.floor(done * 100 / total)) : 0;
+      publishTransferProgress(notice.notificationId, this.transferLabel, percent).catch(() => {});
+    }
+  }
+
+  private appendHistory(label: string, detail: string, finished: boolean, retry?: FileItem[], upload?: UploadJob,
+    offline?: FileItem): void {
     const row: HistoryRow = {
       id: ++this.sequence, label: label, detail: detail, finished: finished, retry: retry, upload: upload,
+      offline: offline, bytes: finished || this.transferBytes > 0 ? this.transferBytes : undefined,
       date: new Date().toLocaleString('zh-CN')
     };
     this.history = [row, ...this.history].slice(0, 160);
     this.saveLibrary();
   }
 
-  private finishTransfer(label: string, detail: string, finished: boolean, retry?: FileItem[]): void {
-    this.appendHistory(label, detail, finished, retry);
+  private finishTransfer(label: string, detail: string, finished: boolean, retry?: FileItem[], offline?: FileItem): void {
+    this.appendHistory(label, detail, finished, retry, undefined, offline);
+    this.showTransferOutcome(historyFailed(finished, detail));
     this.endTransfer();
   }
 
+  private showTransferOutcome(failed: boolean): void {
+    if (this.tab === 'transfers' && this.transferGroup === 'running') {
+      this.transferGroup = failed ? 'failed' : 'completed';
+    }
+  }
+
   private endTransfer(): void {
+    const control = this.transfer;
     this.transfer = undefined;
+    if (control && this.backgroundOwner === control) {
+      this.releaseBackground(control);
+    }
     this.transferLabel = '';
     this.fraction = 0;
+    this.transferPaused = false;
+    this.resetTransferBytes();
   }
 
   private cancelTransfer(): void {
@@ -1279,36 +1479,37 @@ struct Index {
     });
   }
 
-  private updateUpload(id: number, state: string, progress: number): void {
+  private updateUpload(id: number, state: string): void {
     this.uploadQueue = this.uploadQueue.map((entry: UploadEntry): UploadEntry => entry.id === id ?
-      { id: id, job: entry.job, state: state, progress: progress } : entry);
+      { id: id, job: entry.job, state: state } : entry);
   }
 
   private async uploadOne(job: UploadJob, control: TransferControl,
     progress: (value: number) => void): Promise<string> {
     const target = childPath(job.folder, job.name);
+    const bytes = (done: number, total: number): void => { this.updateTransferBytes(done, total); };
     try {
-      await this.service.upload(job.uri, target, false, control, progress);
+      await this.service.upload(job.uri, target, false, control, progress, bytes);
       return job.name;
     } catch (error) {
       if (!(error instanceof ApiError) || error.status !== 409) {
         throw error as Error;
       }
     }
-    control.check();
+    await control.waitUntilForeground();
     const choice = await this.waitForConflict(job.name);
     control.check();
     if (choice === 'skip' || choice === 'cancel') {
       return '';
     }
     if (choice === 'replace') {
-      await this.service.upload(job.uri, target, true, control, progress);
+      await this.service.upload(job.uri, target, true, control, progress, bytes);
       return job.name;
     }
     for (let i = 2; i <= 100; i++) {
       const name = availableName(job.name, i);
       try {
-        await this.service.upload(job.uri, childPath(job.folder, name), false, control, progress);
+        await this.service.upload(job.uri, childPath(job.folder, name), false, control, progress, bytes);
         return name;
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 409) {
@@ -1333,26 +1534,27 @@ struct Index {
     this.conflictChoiceAll = '';
     const control = this.beginTransfer('正在准备上传');
     const entries = jobs.map((job: UploadJob): UploadEntry => ({
-      id: ++this.sequence, job: job, state: '等待上传', progress: 0
+      id: ++this.sequence, job: job, state: '等待上传'
     }));
     this.uploadQueue = entries;
     let succeeded = 0;
     let failed = 0;
     let skipped = 0;
     try {
+      await this.prepareBackground(control);
       for (let index = 0; index < entries.length && !control.cancelled; index++) {
         const entry = entries[index];
         const job = entry.job;
         const label = '上传 · ' + job.name;
         this.transferLabel = label;
-        this.updateUpload(entry.id, '上传中', 0);
+        this.resetTransferBytes();
+        this.updateUpload(entry.id, '上传中');
         let detail = '';
         let done = false;
         let retry: UploadJob | undefined;
         try {
           const finalName = await this.uploadOne(job, control, (progress: number) => {
-            this.fraction = (index + progress) / jobs.length;
-            this.updateUpload(entry.id, '上传中', progress);
+            this.fraction = progress;
           });
           if (finalName) {
             succeeded++;
@@ -1370,7 +1572,7 @@ struct Index {
           detail = this.explain(error as Error);
           retry = job;
         }
-        this.updateUpload(entry.id, done ? '已完成' : retry ? '失败' : '已跳过', done ? 1 : 0);
+        this.updateUpload(entry.id, done ? '已完成' : retry ? '失败' : '已跳过');
         if (retryId !== undefined) {
           this.history = this.history.filter((row: HistoryRow): boolean => row.id !== retryId);
         }
@@ -1381,6 +1583,9 @@ struct Index {
       }
       this.status = (control.cancelled ? '已取消剩余上传。' : '') + '已上传 ' + succeeded +
         ' 项，跳过 ' + skipped + ' 项，失败 ' + failed + ' 项。';
+      if (succeeded || skipped || failed) {
+        this.showTransferOutcome(failed > 0);
+      }
     } finally {
       this.uploadQueue = [];
       this.conflictChoiceAll = '';
@@ -1423,7 +1628,13 @@ struct Index {
     return context.cacheDir + '/transfer-' + Date.now() + '-' + (++this.sequence);
   }
 
-  private async download(items: FileItem[]): Promise<void> {
+  private forgetTransferFailure(retryId?: number): void {
+    if (retryId !== undefined) {
+      this.history = this.history.filter((row: HistoryRow): boolean => row.id !== retryId);
+    }
+  }
+
+  private async download(items: FileItem[], retryId?: number): Promise<void> {
     if (!items.length || this.transfer) {
       return;
     }
@@ -1434,8 +1645,13 @@ struct Index {
     const control = this.beginTransfer(label);
     const temp = this.temporary();
     try {
-      await this.service.download(items, temp, control, (progress: number) => { this.fraction = progress; });
+      await this.prepareBackground(control);
+      await this.service.download(items, temp, control, (progress: number) => { this.fraction = progress; },
+        (done: number, total: number) => { this.updateTransferBytes(done, total); });
+      await this.releaseBackground(control);
       this.transferLabel = '选择保存位置';
+      this.transferSpeed = 0;
+      await control.waitUntilForeground();
       const options = new picker.DocumentSaveOptions();
       options.newFileNames = [name];
       const targets = await this.makePicker().save(options);
@@ -1450,12 +1666,16 @@ struct Index {
       } finally {
         await fs.close(destination);
       }
+      this.forgetTransferFailure(retryId);
       this.finishTransfer(label, '已保存到所选位置。', true);
       this.status = '已保存 ' + name;
       this.endSelection();
     } catch (error) {
       const detail = control.cancelled ? '已取消下载。' : this.explain(error as Error);
-      this.finishTransfer(label, detail, false, control.cancelled ? undefined : items.slice(0, 120));
+      if (!control.cancelled) {
+        this.forgetTransferFailure(retryId);
+      }
+      this.finishTransfer(label, detail, false, control.cancelled ? undefined : items.slice());
       this.status = detail;
     } finally {
       await fs.unlink(temp).catch(() => {});
@@ -1512,6 +1732,9 @@ struct Index {
       return;
     }
     this.closeSheet();
+    if (this.tab === 'files') {
+      this.previewBrowse = this.captureBrowse();
+    }
     const ticket = ++this.previewSequence;
     this.active = item;
     this.title = item.name;
@@ -1547,7 +1770,9 @@ struct Index {
         return;
       }
       if (format === 'pdf') {
-        const result = await this.pdfController.loadDocument(temp);
+        const position = this.pdfPositions.find((saved: PdfPosition): boolean =>
+          saved.path === item.path && saved.modified === item.modified);
+        const result = await this.pdfController.loadDocument(temp, undefined, position?.page ?? 0);
         if (ticket !== this.previewSequence || this.sheet !== 'preview') {
           this.pdfController.releaseDocument();
           return;
@@ -1645,7 +1870,7 @@ struct Index {
     }
   }
 
-  private async saveOffline(item: FileItem): Promise<void> {
+  private async saveOffline(item: FileItem, retryId?: number): Promise<void> {
     const store = this.offlineStore;
     if (!store || item.directory || this.transfer) {
       return;
@@ -1654,18 +1879,23 @@ struct Index {
     const control = this.beginTransfer('保存离线 · ' + item.name);
     let pending: OfflineEntry | undefined;
     try {
+      await this.prepareBackground(control);
       pending = await store.prepare(item);
       await this.service.download([item], store.path(pending), control, (progress: number) => {
         this.fraction = progress;
-      });
+      }, (done: number, total: number) => { this.updateTransferBytes(done, total); });
       control.check();
       this.offlineFiles = await store.save(pending);
       pending = undefined;
+      this.forgetTransferFailure(retryId);
       this.finishTransfer('保存离线 · ' + item.name, '已保存到本机', true);
       this.status = '已保存离线文件。';
     } catch (error) {
       const message = control.cancelled ? '已取消保存。' : this.explain(error as Error);
-      this.finishTransfer('保存离线 · ' + item.name, message, false);
+      if (!control.cancelled) {
+        this.forgetTransferFailure(retryId);
+      }
+      this.finishTransfer('保存离线 · ' + item.name, message, false, undefined, control.cancelled ? undefined : item);
       this.status = message;
     } finally {
       if (pending) {
@@ -2277,11 +2507,22 @@ struct Index {
   fileScreen() {
     Column() {
       this.fileHeader()
-      if (this.folderError) {
+      if (this.folderError || (this.library === 'folder' && this.cachedListing)) {
         Row({ space: 8 }) {
-          Text(this.folderError).fontSize(13).fontColor(INK).layoutWeight(1)
+          Column({ space: 4 }) {
+            if (this.folderError) {
+              Text(this.folderError).fontSize(13).fontColor(INK).width('100%')
+            }
+            if (this.library === 'folder' && this.cachedListing) {
+              Text('本机缓存 · 文件列表可能有变化').fontSize(12).fontColor(MUTED).width('100%')
+            }
+          }.layoutWeight(1)
           this.action('重试', () => {
-            if (this.failedPath === this.path) { this.refreshView(); } else { this.browse(this.failedPath); }
+            if (!this.failedPath || this.failedPath === this.path) {
+              this.refreshView();
+            } else {
+              this.browse(this.failedPath);
+            }
           })
         }.width('100%').padding({ left: 13, right: 13, top: 4, bottom: 4 }).backgroundColor(PALE_BLUE)
       } else if (this.busy && !this.itemsInView().length) {
@@ -2331,44 +2572,111 @@ struct Index {
         Button('取消').fontSize(12).height(30).fontColor(BLUE).backgroundColor(WHITE)
           .onClick(() => { this.cancelTransfer(); })
       }.width('100%')
-      Progress({ value: this.fraction * 100, total: 100, type: ProgressType.Linear }).color(BLUE)
-        .backgroundColor(LINE).width('100%')
+      if (this.transferTotal > 0 || this.fraction > 0) {
+        Progress({ value: this.transferPercent(), total: 100, type: ProgressType.Linear }).color(BLUE)
+          .backgroundColor(LINE).width('100%')
+      }
+      Text(this.transferMetrics()).fontSize(12).fontColor(MUTED).width('100%')
     }.width('100%').padding(10).backgroundColor(PALE_BLUE).borderRadius(12)
+  }
+
+  private transferPercent(): number {
+    return this.fraction >= 1 ? 100 : Math.min(99, Math.floor(100 *
+      (this.transferTotal > 0 ? this.transferBytes / this.transferTotal : this.fraction)));
+  }
+
+  private transferMetrics(): string {
+    const amount = this.transferTotal > 0 ?
+      sizeLabel(this.transferBytes) + ' / ' + sizeLabel(this.transferTotal) + ' · ' + this.transferPercent() + '%' :
+      this.transferBytes > 0 ? sizeLabel(this.transferBytes) : '';
+    if (this.transferPaused) {
+      return '已暂停 · 返回应用后继续' + (amount ? ' · ' + amount : '');
+    }
+    if (amount) {
+      return amount + (this.transferSpeed > 0 && this.fraction < 1 ? ' · ' + sizeLabel(this.transferSpeed) + '/秒' : '');
+    }
+    return this.fraction >= 1 ? '100%' : '等待传输数据';
+  }
+
+  private transferHistory(failed: boolean): HistoryRow[] {
+    return this.history.filter((row: HistoryRow): boolean => historyFailed(row.finished, row.detail) === failed);
+  }
+
+  private openTransfers(): void {
+    if (this.tab !== 'transfers') {
+      this.transferGroup = this.transferLabel || !this.history.length ? 'running' :
+        this.transferHistory(true).length ? 'failed' : 'completed';
+      this.tab = 'transfers';
+    }
+  }
+
+  @Builder
+  transferGroupButton(group: string, label: string, count: number) {
+    Button(label + ' ' + count).type(ButtonType.Normal).layoutWeight(1).height(40).padding(0).borderRadius(9)
+      .fontSize(13).fontColor(this.transferGroup === group ? BLUE : MUTED)
+      .fontWeight(this.transferGroup === group ? FontWeight.Bold : FontWeight.Medium)
+      .backgroundColor(this.transferGroup === group ? PALE_BLUE : WHITE)
+      .accessibilityText(label + '，' + count + ' 项' + (this.transferGroup === group ? '，已选中' : ''))
+      .onClick(() => { this.transferGroup = group; })
   }
 
   @Builder
   transfersScreen() {
     Column({ space: 14 }) {
-      if (!this.history.length && !this.transferLabel) {
-        Text('暂无传输记录').fontSize(15).fontColor(MUTED).width('100%').margin({ top: 12 })
+      Row({ space: 3 }) {
+        this.transferGroupButton('running', '运行中', this.uploadQueue.filter(
+          (entry: UploadEntry): boolean => entry.state === '等待上传').length + (this.transferLabel ? 1 : 0))
+        this.transferGroupButton('completed', '已完成', this.transferHistory(false).length)
+        this.transferGroupButton('failed', '失败', this.transferHistory(true).length)
+      }.width('100%').padding(4).backgroundColor(WHITE).borderRadius(12)
+      if (this.transferGroup === 'running') {
+        if (this.transferLabel) {
+          this.transferStatus()
+        } else {
+          Text('暂无运行中的传输').fontSize(14).fontColor(MUTED).width('100%').margin({ top: 12 })
+        }
+      } else if (!this.transferHistory(this.transferGroup === 'failed').length) {
+        Text(this.transferGroup === 'failed' ? '暂无失败记录' : '暂无已完成记录')
+          .fontSize(14).fontColor(MUTED).width('100%').margin({ top: 12 })
       }
       List({ space: 8 }) {
-        ForEach(this.uploadQueue, (entry: UploadEntry) => {
-          ListItem() {
-            Column({ space: 6 }) {
-              Text(entry.job.name).fontSize(15).fontColor(INK).width('100%')
-              Text(entry.state + (entry.state === '上传中' ? ' · ' + Math.round(entry.progress * 100) + '%' : ''))
-                .fontSize(12).fontColor(MUTED).width('100%')
-            }.padding(12).width('100%').borderRadius(13).backgroundColor(WHITE)
-          }
-        }, (entry: UploadEntry): string => String(entry.id) + '|' + entry.state + '|' + Math.floor(entry.progress * 100))
-        ForEach(this.history, (item: HistoryRow) => {
-          ListItem() {
-            Column({ space: 5 }) {
-              Text(item.label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).width('100%')
-              Text(item.detail).fontSize(13).fontColor(item.finished ? MUTED : '#8E3725').width('100%')
-              if (item.date) {
-                Text(item.date).fontSize(12).fontColor(MUTED).width('100%')
+        if (this.transferGroup === 'running') {
+          ForEach(this.uploadQueue.filter((entry: UploadEntry): boolean => entry.state === '等待上传'),
+            (entry: UploadEntry) => {
+              ListItem() {
+                Column({ space: 5 }) {
+                  Text(entry.job.name).fontSize(15).fontColor(INK).width('100%')
+                  Text(entry.state).fontSize(12).fontColor(MUTED).width('100%')
+                }.padding(12).width('100%').borderRadius(13).backgroundColor(WHITE)
               }
-              if (item.retry?.length) {
-                this.action('重试下载', () => { this.download(item.retry ?? []); })
-              }
-              if (item.upload) {
-                this.action('重试上传', () => { this.retryUpload(item); })
-              }
-            }.padding(13).width('100%').borderRadius(13).backgroundColor(WHITE)
-          }
-        }, (item: HistoryRow): string => String(item.id))
+            }, (entry: UploadEntry): string => String(entry.id))
+        } else {
+          ForEach(this.transferHistory(this.transferGroup === 'failed'), (item: HistoryRow) => {
+            ListItem() {
+              Column({ space: 6 }) {
+                Text(item.label).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK).width('100%')
+                Text(item.detail).fontSize(13).fontColor(this.transferGroup === 'failed' ? '#8E3725' : MUTED).width('100%')
+                if (item.date || item.bytes !== undefined) {
+                  Text((item.bytes === undefined ? '' : sizeLabel(item.bytes) + (item.date ? ' · ' : '')) + (item.date ?? ''))
+                    .fontSize(12).fontColor(MUTED).width('100%')
+                }
+                if (item.retry?.length || item.upload || item.offline) {
+                  Button('重试').height(34).fontSize(13).backgroundColor(PALE_BLUE).fontColor(BLUE)
+                    .enabled(!this.transferLabel).onClick(() => {
+                      this.transferGroup = 'running';
+                      if (item.upload) {
+                        this.retryUpload(item);
+                      } else if (item.offline) {
+                        this.saveOffline(item.offline, item.id);
+                      } else {
+                        this.download(item.retry ?? [], item.id);
+                      }
+                    })
+                }
+              }.padding(13).width('100%').borderRadius(13).backgroundColor(WHITE)
+            }
+          }, (item: HistoryRow): string => String(item.id))
+        }
       }.layoutWeight(1).width('100%')
     }.width('100%').layoutWeight(1).padding({ left: 20, right: 20, top: 10 })
   }
@@ -2411,7 +2719,7 @@ struct Index {
           this.sectionLabel('文件与传输')
           this.settingsRow('显示与排序', this.grid ? '网格视图' : '列表视图', () => { this.settingsPage = 'appearance'; })
           this.settingsRow('传输记录', this.history.length + ' 条记录', () => {
-            this.settingsPage = ''; this.tab = 'transfers';
+            this.settingsPage = ''; this.openTransfers();
           })
           this.settingsRow('离线文件', this.offlineFiles.length + ' 个本地副本', () => {
             this.settingsPage = ''; this.tab = 'offline';
@@ -2451,7 +2759,7 @@ struct Index {
   @Builder
   footer() {
     Column({ space: 8 }) {
-      if (this.transferLabel) {
+      if (this.transferLabel && this.tab !== 'transfers') {
         this.transferStatus()
       }
       if (this.status) {
@@ -2621,7 +2929,7 @@ struct Index {
       })
       BottomDestination({
         icon: $r('app.media.ui_transfers'), label: '传输', active: this.tab === 'transfers',
-        onActivate: () => { this.tab = 'transfers'; }
+        onActivate: () => { this.openTransfers(); }
       })
     }.width('100%').padding({ left: 8, right: 8, top: 4, bottom: 5 })
       .backgroundColor(WHITE).border({ width: { top: 1 }, color: LINE })
@@ -2740,8 +3048,21 @@ struct Index {
               }
             })
         } else if (this.sheet === 'delete') {
-          Text('该操作会删除服务器上的文件。').fontSize(14).fontColor(MUTED).width('100%')
-          Button('确认删除').backgroundColor('#8E3725').fontColor(WHITE).height(44)
+          Text('以下项目将从服务器永久删除。文件夹内的内容也会一并删除。')
+            .fontSize(14).fontColor(MUTED).width('100%')
+          Scroll() {
+            Column({ space: 10 }) {
+              ForEach(this.pendingDelete, (item: FileItem) => {
+                Column({ space: 2 }) {
+                  Text(item.name).fontSize(14).fontColor(INK).width('100%')
+                  if (this.library === 'search' || this.library === 'favorites' || this.library === 'recent') {
+                    Text(parentPath(item.path)).fontSize(12).fontColor(MUTED).width('100%')
+                  }
+                }.width('100%')
+              }, (item: FileItem): string => item.path)
+            }.width('100%').padding(10)
+          }.width('100%').constraintSize({ maxHeight: 200 }).backgroundColor(WHITE).borderRadius(10)
+          Button('永久删除').backgroundColor('#8E3725').fontColor(WHITE).height(44)
             .onClick(() => { this.remove(); })
         } else if (this.sheet === 'upload-conflict') {
           Text(this.conflictName).fontSize(15).fontColor(INK).width('100%')
