@@ -14,6 +14,11 @@ const PALE_BLUE = '#EAF4FF';
 const PAPER = '#F3F6FB';
 const LINE = '#E5ECF4';
 const WHITE = '#FFFFFF';
+const FILE_SELECT_WIDTH = 34;
+const FILE_ICON_WIDTH = 32;
+const FILE_SIZE_WIDTH = 54;
+const FILE_MENU_WIDTH = 32;
+const FILE_COLUMN_GAP = 5;
 
 function sizeLabel(bytes: number): string {
   if (bytes < 1024) {
@@ -1148,6 +1153,15 @@ struct Index {
     return visible.length > 0 && visible.every((item: FileItem): boolean => this.selection.includes(item.path));
   }
 
+  private sortBy(column: string): void {
+    if (this.library === 'recent') {
+      return;
+    }
+    this.reversed = this.sort === column && !this.reversed;
+    this.sort = column;
+    this.saveLibrary();
+  }
+
   private selectVisible(): void {
     const paths = this.visible().map((item: FileItem): string => item.path);
     if (this.allVisibleSelected()) {
@@ -1241,52 +1255,51 @@ struct Index {
     Button() {
       Row({ space: 7 }) {
         Image(icon).width(19).height(19)
-        Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor(primary ? WHITE : INK)
+        Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor(primary ? WHITE : INK).maxLines(1)
       }
-    }.type(ButtonType.Normal).height(42).padding({ left: 11, right: 11 }).borderRadius(11)
+    }.type(ButtonType.Normal).height(42).padding({ left: 10, right: 10 }).borderRadius(11).clip(true)
       .backgroundColor(primary ? BLUE : WHITE).border({ color: primary ? BLUE : LINE, width: 1 })
       .accessibilityText(label).onClick(run)
   }
 
   @Builder
   heading() {
-    Row({ space: 9 }) {
-      this.iconButton($r('app.media.ui_menu'), '导航', () => { this.title = '导航'; this.sheet = 'navigation'; })
-      if (this.tab === 'files') {
-        Row({ space: 6 }) {
-          Image($r('app.media.ui_brand')).width(29).height(29)
-          Text('File').fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
+    Column({ space: 7 }) {
+      Row({ space: 12 }) {
+        this.iconButton($r('app.media.ui_menu'), '导航', () => { this.title = '导航'; this.sheet = 'navigation'; })
+        if (this.tab === 'files') {
+          Row({ space: 7 }) {
+            Image($r('app.media.ui_brand')).width(29).height(29)
+            Text('File').fontSize(20).fontWeight(FontWeight.Bold).fontColor(INK)
+          }.layoutWeight(1)
+        } else {
+          Text('传输中心').fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
         }
-        Row({ space: 5 }) {
+        this.iconButton($r('app.media.ui_settings'), '设置', () => { this.settingsPage = 'home'; },
+          !!this.pendingUpdate || !!this.offeredUpdate)
+      }.width('100%').height(42)
+      if (this.tab === 'files') {
+        Row({ space: 9 }) {
           Image($r('app.media.ui_search')).width(18).height(18)
           TextInput({ placeholder: '搜索文件', text: this.filter }).height(40).layoutWeight(1)
             .backgroundColor(Color.Transparent).fontColor(INK).padding(0)
             .enterKeyType(EnterKeyType.Search).onChange((value: string) => { this.filter = value; })
             .onSubmit(() => { this.searchEverywhere(this.filter); })
-        }.height(42).padding({ left: 10, right: 9 }).borderRadius(21).backgroundColor(PAPER).layoutWeight(1)
-      } else {
-        Text('传输中心').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+        }.width('100%').height(42).padding({ left: 13, right: 12 }).borderRadius(15).backgroundColor(PAPER)
       }
-      this.iconButton($r('app.media.ui_settings'), '设置', () => { this.settingsPage = 'home'; },
-        !!this.pendingUpdate || !!this.offeredUpdate)
-    }.width('100%').backgroundColor(WHITE).padding({ left: 12, right: 12, top: 9, bottom: 9 })
+    }.width('100%').backgroundColor(WHITE).padding({ left: 13, right: 13, top: 7, bottom: 9 })
       .border({ width: { bottom: 1 }, color: LINE })
   }
 
   @Builder
   fileHeader() {
-    Column({ space: 11 }) {
+    Column({ space: 9 }) {
       Row({ space: 6 }) {
-        Column({ space: 3 }) {
-          Text(this.folderLabel()).width('100%').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
-            .width('100%').fontSize(12).fontColor(MUTED)
-        }.layoutWeight(1)
-        Row({ space: 2 }) {
-          this.iconButton($r('app.media.ui_list'), '列表视图', () => { this.grid = false; this.saveLibrary(); }, !this.grid)
-          this.iconButton($r('app.media.ui_grid'), '网格视图', () => { this.grid = true; this.saveLibrary(); }, this.grid)
-        }.borderRadius(12).backgroundColor(PAPER)
+        Text(this.folderLabel()).fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        this.iconButton(this.grid ? $r('app.media.ui_grid') : $r('app.media.ui_list'),
+          this.grid ? '网格视图，切换为列表' : '列表视图，切换为网格',
+          () => { this.grid = !this.grid; this.saveLibrary(); })
         this.iconButton($r('app.media.ui_filter'), '按文件类型筛选', () => {
           this.title = '文件类型'; this.sheet = 'type';
         }, this.kind !== '全部')
@@ -1326,14 +1339,31 @@ struct Index {
           this.action('取消', () => { this.clipboard = []; this.clipboardCount = 0; })
         }.width('100%')
       }
-      Row({ space: 4 }) {
+      Row({ space: FILE_COLUMN_GAP }) {
         this.selectBox(this.allVisibleSelected(), '全选当前结果', () => { this.selectVisible(); })
-        Button(this.sort + ((this.sort === '名称') !== this.reversed ? ' ↑' : ' ↓')).height(38).fontSize(13)
-          .backgroundColor(Color.Transparent).fontColor(MUTED).padding({ left: 3, right: 3 }).layoutWeight(1)
-          .onClick(() => { this.title = '排序'; this.sheet = 'sort'; })
-        Text('大小').width(58).fontSize(12).fontColor(MUTED).textAlign(TextAlign.End)
-        Blank().width(30)
-      }.width('100%').height(40).padding({ left: 2, right: 6 }).borderRadius(9).backgroundColor(PAPER)
+        if (this.grid) {
+          if (this.library === 'recent') {
+            Text('按访问顺序').fontSize(12).fontColor(MUTED).height(38).layoutWeight(1)
+          } else {
+            Text(this.sort + '排序').fontSize(12).fontColor(MUTED).height(38).layoutWeight(1)
+              .onClick(() => { this.title = '排序'; this.sheet = 'sort'; })
+          }
+        } else {
+          Row().width(FILE_ICON_WIDTH)
+          if (this.library === 'recent') {
+            Text('名称').fontSize(12).fontColor(MUTED).layoutWeight(1).height(38)
+            Text('大小').width(FILE_SIZE_WIDTH).fontSize(12).fontColor(MUTED).height(38).textAlign(TextAlign.End)
+          } else {
+            Text('名称' + (this.sort === '名称' ? (this.reversed ? ' ↓' : ' ↑') : ''))
+              .fontSize(12).fontColor(MUTED).layoutWeight(1).height(38)
+              .accessibilityText('按名称排序').onClick(() => { this.sortBy('名称'); })
+            Text('大小' + (this.sort === '大小' ? (this.reversed ? ' ↑' : ' ↓') : ''))
+              .width(FILE_SIZE_WIDTH).fontSize(12).fontColor(MUTED).height(38).textAlign(TextAlign.End)
+              .accessibilityText('按大小排序').onClick(() => { this.sortBy('大小'); })
+          }
+          Row().width(FILE_MENU_WIDTH)
+        }
+      }.width('100%').height(38).padding({ right: 3 }).borderRadius(9).backgroundColor(PAPER)
     }.width('100%').padding({ left: 12, right: 12, top: 12, bottom: 4 })
   }
 
@@ -1346,7 +1376,7 @@ struct Index {
         }
       }.width(16).height(16).borderRadius(4)
         .backgroundColor(checked ? BLUE : WHITE).border({ width: 1, color: checked ? BLUE : '#9AACC0' })
-    }.type(ButtonType.Normal).width(34).height(40).padding(0)
+    }.type(ButtonType.Normal).width(FILE_SELECT_WIDTH).height(40).padding(0)
       .backgroundColor(Color.Transparent).accessibilityText(label).onClick(run)
   }
 
@@ -1354,7 +1384,7 @@ struct Index {
   fileIcon(item: FileItem) {
     Stack() {
       Image(this.itemIcon(item)).width(22).height(22)
-    }.width(35).height(35).borderRadius(9).backgroundColor(PAPER).onClick(() => { this.openItem(item); })
+    }.width(FILE_ICON_WIDTH).height(34).borderRadius(9).backgroundColor(PAPER).onClick(() => { this.openItem(item); })
   }
 
   @Builder
@@ -1363,16 +1393,16 @@ struct Index {
       Row() {
         this.fileIcon(item)
         Blank()
-        Button(this.selection.includes(item.path) ? '●' : '○').fontSize(21).fontColor(BLUE)
-          .width(40).height(42).padding(0).backgroundColor(Color.Transparent)
-          .accessibilityText('选择 ' + item.name).onClick(() => { this.toggle(item); })
+        this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
       }.width('100%')
       Text(item.name).fontSize(14).fontColor(INK).fontWeight(FontWeight.Medium)
         .width('100%').maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         .onClick(() => { this.openItem(item); })
       Row() {
         Text(item.directory ? '文件夹' : sizeLabel(item.size)).fontSize(12).fontColor(MUTED).layoutWeight(1)
-        Button('···').height(37).width(37).padding(0).fontSize(19).fontColor(BLUE)
+        Button() {
+          Image($r('app.media.ui_more')).width(17).height(17)
+        }.height(37).width(37).padding(0)
           .backgroundColor(Color.Transparent).accessibilityText(item.name + ' 的操作')
           .onClick(() => { this.showDetails(item); })
       }.width('100%')
@@ -1382,7 +1412,7 @@ struct Index {
 
   @Builder
   fileRow(item: FileItem) {
-    Row({ space: 6 }) {
+    Row({ space: FILE_COLUMN_GAP }) {
       this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
       this.fileIcon(item)
       Column({ space: 4 }) {
@@ -1394,13 +1424,13 @@ struct Index {
         }
       }.layoutWeight(1).onClick(() => { this.openItem(item); })
         .gesture(LongPressGesture().onAction(() => { this.showDetails(item); }))
-      Text(item.directory ? '—' : sizeLabel(item.size)).width(58).fontSize(11).fontColor(MUTED)
+      Text(item.directory ? '—' : sizeLabel(item.size)).width(FILE_SIZE_WIDTH).fontSize(11).fontColor(MUTED)
         .textAlign(TextAlign.End).maxLines(1)
       Button() {
         Image($r('app.media.ui_more')).width(17).height(17)
-      }.width(30).height(42).padding(0).backgroundColor(Color.Transparent)
+      }.width(FILE_MENU_WIDTH).height(42).padding(0).backgroundColor(Color.Transparent)
         .accessibilityText(item.name + ' 的操作').onClick(() => { this.showDetails(item); })
-    }.width('100%').height(58).padding({ left: 0, right: 3 })
+    }.width('100%').constraintSize({ minHeight: 55 }).padding({ left: 0, right: 3, top: 5, bottom: 5 })
       .backgroundColor(this.selection.includes(item.path) ? PALE_BLUE : WHITE)
   }
 
@@ -1567,7 +1597,8 @@ struct Index {
       }
       if (this.tab === 'files') {
         Row() {
-          Text(this.visible().length + ' 项').fontSize(12).fontColor(MUTED).layoutWeight(1)
+          Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
+            .fontSize(12).fontColor(MUTED).layoutWeight(1)
           Text(sizeLabel(this.visible().reduce((size: number, item: FileItem): number =>
             size + (item.directory ? 0 : item.size), 0))).fontSize(12).fontColor(MUTED)
         }.width('100%').height(28)
