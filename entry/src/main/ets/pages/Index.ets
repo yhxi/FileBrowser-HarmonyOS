@@ -4,7 +4,8 @@ import { LengthMetrics } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { backgroundTaskManager } from '@kit.BackgroundTasksKit';
-import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { fileIo as fs, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { systemShare } from '@kit.ShareKit';
 import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, describeFileError, parentPath,
@@ -14,6 +15,7 @@ import { Breadcrumb, FILE_TYPES, availableName, breadcrumbs, displayFiles, fileT
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 import { DirectorySummary, RenameTarget, TypeCount, buildRenames, fileCsv, filterAdvanced, summarize, validName } from '../services/FileTools';
 import { OfflineEntry, OfflineStore } from '../services/OfflineStore';
+import { freeDestinationName, invalidDestination, relocationConflicts, relocationItems } from '../services/Relocation';
 import { TransferRate, historyFailed, publishTransferProgress, startTransferBackground, stopTransferBackground } from '../services/TransferSupport';
 
 const INK = '#142842';
@@ -129,6 +131,12 @@ interface LocalLibrary {
   reversed: boolean;
   cached?: CachedDirectory;
   pdfPositions?: PdfPosition[];
+  recentDestinations?: string[];
+}
+
+interface RelocationFailure {
+  item: FileItem;
+  reason: string;
 }
 
 interface ServerSettings {
@@ -162,8 +170,10 @@ struct Index {
   };
   private loadVersion: number = 0;
   private sequence: number = 0;
-  private clipboard: FileItem[] = [];
-  private clipboardAction: string = 'copy';
+  private relocating: FileItem[] = [];
+  private relocationAction: string = 'copy';
+  private relocationListing: FileItem[] = [];
+  private relocationRequest: number = 0;
   private active?: FileItem;
   private conflictResolve?: (choice: string) => void;
   private conflictChoiceAll: string = '';
@@ -184,6 +194,7 @@ struct Index {
   private pdfPositions: PdfPosition[] = [];
   private settings?: preferences.Preferences;
   private updater?: UpdateService;
+  private lastDownloadFolder: string = '';
   private libraryKey: string = '';
   private archiveItems: FileItem[] = [];
   private editorOriginal: string = '';
@@ -206,7 +217,14 @@ struct Index {
   @State title: string = '';
   @State preview: string = '';
   @State previewUri: string = '';
-  @State clipboardCount: number = 0;
+  @State recentDestinations: string[] = [];
+  @State relocationFolder: string = '/';
+  @State relocationFolders: FileItem[] = [];
+  @State relocationLoading: boolean = false;
+  @State relocationError: string = '';
+  @State relocationClashes: FileItem[] = [];
+  @State relocationFailures: RelocationFailure[] = [];
+  @State relocationSummary: string = '';
   @State transferLabel: string = '';
   @State transferPaused: boolean = false;
   @State transferBytes: number = 0;
@@ -220,6 +238,9 @@ struct Index {
   @State addressInput: string = '';
   @State settingsError: string = '';
   @State installedVersion: string = '';
+  @State directDownloadFolder: string = '';
+  @State downloadDirectoryBusy: boolean = false;
+  @State downloadDirectoryNote: string = '';
   @State pendingUpdate?: UpdatePackage = undefined;
   @State updateBusy: boolean = false;
   @State updateNote: string = '';
@@ -301,6 +322,8 @@ struct Index {
     try {
       const store = await preferences.getPreferences(context, { name: 'file-space' });
       this.settings = store;
+      this.lastDownloadFolder = store.getSync('download-folder-uri', '') as string;
+      this.directDownloadFolder = store.getSync('direct-download-folder', '') as string;
       const saved = store.getSync('server-settings', '') as string;
       if (saved) {
         const server = JSON.parse(saved) as ServerSettings;
@@ -441,8 +464,6 @@ struct Index {
     this.ready = false;
     this.files = [];
     this.selection = [];
-    this.clipboard = [];
-    this.clipboardCount = 0;
     this.useLibrary('folder');
     this.password = '';
     this.otp = '';
@@ -528,7 +549,9 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.sheet) {
-      if (this.sheet === 'file-organize' || this.sheet === 'file-more') {
+      if (this.sheet === 'relocation-conflicts' && !this.toolBusy) {
+        this.backToDestination();
+      } else if (this.sheet === 'file-more') {
         this.sheet = 'details';
       } else {
         this.closeSheet();
@@ -636,6 +659,7 @@ struct Index {
     this.cachedDirectory = undefined;
     this.cachedListing = false;
     this.pdfPositions = [];
+    this.recentDestinations = [];
     this.browseStack = [];
     this.offlineFiles = [];
     this.offlineStore = undefined;
@@ -656,6 +680,7 @@ struct Index {
         this.reversed = data.reversed ?? false;
         this.cachedDirectory = data.cached;
         this.pdfPositions = data.pdfPositions ?? [];
+        this.recentDestinations = data.recentDestinations ?? [];
         this.sequence = Math.max(this.sequence, this.history[0]?.id ?? 0);
       }
     } catch {
@@ -671,7 +696,7 @@ struct Index {
     const data: LocalLibrary = {
       favorites: this.favorites, recent: this.recent, history: this.history,
       grid: this.grid, sort: this.sort, reversed: this.reversed, cached: this.cachedDirectory,
-      pdfPositions: this.pdfPositions
+      pdfPositions: this.pdfPositions, recentDestinations: this.recentDestinations
     };
     try {
       store.putSync(this.libraryKey, JSON.stringify(data));
@@ -743,6 +768,21 @@ struct Index {
         this.busy = false;
       }
     }
+  }
+
+  private searchCurrentFolder(): void {
+    if (this.library !== 'search') {
+      return;
+    }
+    const term = this.filter;
+    const previous = this.browseStack[this.browseStack.length - 1];
+    if (this.browseStack.length) {
+      this.restoreBrowse();
+    }
+    if (previous?.library !== 'folder') {
+      this.useLibrary('folder');
+    }
+    this.filter = term;
   }
 
   private async refreshView(): Promise<void> {
@@ -849,7 +889,7 @@ struct Index {
       if (version !== this.loadVersion) {
         return;
       }
-      if (this.path !== path) {
+      if (this.path !== path || this.library !== 'folder') {
         this.filter = '';
       }
       this.path = path;
@@ -983,8 +1023,6 @@ struct Index {
     this.ready = false;
     this.files = [];
     this.selection = [];
-    this.clipboard = [];
-    this.clipboardCount = 0;
     this.history = [];
     this.favorites = [];
     this.recent = [];
@@ -1047,7 +1085,7 @@ struct Index {
   }
 
   private isFileActionSheet(): boolean {
-    return this.sheet === 'details' || this.sheet === 'file-organize' || this.sheet === 'file-more';
+    return this.sheet === 'details' || this.sheet === 'file-more';
   }
 
   private closeSheet(): void {
@@ -1071,6 +1109,7 @@ struct Index {
       return;
     }
     this.sheet = '';
+    this.relocationRequest++;
     this.toolTicket++;
     this.previewSequence++;
     this.preview = '';
@@ -1271,43 +1310,245 @@ struct Index {
   }
 
   private stage(items: FileItem[], action: string): void {
-    this.clipboard = items;
-    this.clipboardCount = items.length;
-    this.clipboardAction = action;
+    const selected = relocationItems(items);
+    if (!selected.length || this.toolBusy) {
+      return;
+    }
+    this.relocating = selected;
+    this.relocationAction = action;
     this.endSelection();
     this.closeSheet();
     this.status = '';
+    this.title = action === 'move' ? '移动到' : '复制到';
+    this.sheet = 'relocation';
+    this.openRelocationFolder(this.path);
   }
 
-  private async paste(): Promise<void> {
-    const items = this.clipboard;
-    if (!items.length) {
-      return;
-    }
-    const folder = this.path;
-    const targets = items.map((item: FileItem): string => childPath(folder, item.name, item.directory));
-    if (items.some((item: FileItem, index: number): boolean =>
-      item.path === targets[index] || (item.directory && folder.startsWith(item.path)))) {
-      this.status = '请选择不同的文件夹作为目标。';
-      return;
-    }
+  private async openRelocationFolder(folder: string): Promise<void> {
+    const ticket = ++this.relocationRequest;
+    this.relocationFolder = folder;
+    this.relocationListing = [];
+    this.relocationFolders = [];
+    this.relocationError = '';
+    this.relocationLoading = true;
     try {
-      await this.service.move(items, targets, this.clipboardAction);
-      if (this.clipboardAction === 'move') {
-        items.forEach((item: FileItem, index: number) => { this.relocateLocal(item, targets[index]); });
+      const listing = await this.service.list(folder);
+      if (ticket === this.relocationRequest) {
+        this.relocationListing = listing;
+        this.relocationFolders = displayFiles(listing.filter((item: FileItem): boolean => item.directory),
+          '', '全部', '名称', false);
       }
-      this.clipboard = [];
-      this.clipboardCount = 0;
-      await this.load(folder);
-      this.status = '已处理 ' + items.length + ' 项。';
     } catch (error) {
-      await this.load(folder);
-      this.status = this.explain(error as Error);
+      if (ticket === this.relocationRequest) {
+        this.relocationError = this.explain(error as Error);
+      }
+    } finally {
+      if (ticket === this.relocationRequest) {
+        this.relocationLoading = false;
+      }
     }
+  }
+
+  private backToDestination(): void {
+    this.title = this.relocationAction === 'move' ? '移动到' : '复制到';
+    this.sheet = 'relocation';
+  }
+
+  private confirmRelocation(): void {
+    if (this.toolBusy || this.relocationLoading || this.relocationError ||
+      invalidDestination(this.relocationFolder, this.relocating, this.relocationAction)) {
+      return;
+    }
+    this.relocationClashes = relocationConflicts(this.relocating, this.relocationListing);
+    if (this.relocationClashes.length) {
+      this.title = this.relocationClashes.length + ' 项同名冲突';
+      this.sheet = 'relocation-conflicts';
+      return;
+    }
+    this.applyRelocation('check');
+  }
+
+  private async applyRelocation(policy: string): Promise<void> {
+    if (this.toolBusy) {
+      return;
+    }
+    const folder = this.relocationFolder;
+    const action = this.relocationAction;
+    const items = this.relocating;
+    this.toolBusy = true;
+    this.relocationError = '';
+    let completed = 0;
+    let skipped = 0;
+    const failures: RelocationFailure[] = [];
+    try {
+      const listing = await this.service.list(folder);
+      const conflicts = relocationConflicts(items, listing);
+      if (policy === 'check' && conflicts.length) {
+        this.relocationListing = listing;
+        this.relocationClashes = conflicts;
+        this.title = conflicts.length + ' 项同名冲突';
+        this.sheet = 'relocation-conflicts';
+        return;
+      }
+      const before = new Map<string, FileItem>();
+      this.relocationListing.forEach((item: FileItem) => { before.set(item.name, item); });
+      const existing = new Map<string, FileItem>();
+      listing.forEach((item: FileItem) => { existing.set(item.name, item); });
+      const used = new Set<string>(existing.keys());
+      const added = new Set<string>();
+      const picked = new Set<string>(items.map((item: FileItem): string => item.path));
+      for (const item of items) {
+        let name = item.name;
+        let replace = false;
+        if (used.has(name)) {
+          if (policy === 'skip') {
+            skipped++;
+            continue;
+          }
+          if (policy === 'keep') {
+            name = freeDestinationName(item, used);
+          } else {
+            const target = existing.get(name);
+            const prior = before.get(name);
+            if (!target || !prior || target.directory || item.directory || added.has(name) ||
+              picked.has(target.path) || target.modified !== prior.modified || target.size !== prior.size) {
+              failures.push({ item: item, reason: '此项无法安全替换，可重新选择保留两份。' });
+              continue;
+            }
+            replace = true;
+          }
+        }
+        const targetPath = childPath(folder, name, item.directory);
+        try {
+          await this.service.move([item], [targetPath], action, replace, !replace);
+          used.add(name);
+          added.add(name);
+          if (action === 'move') {
+            this.relocateLocal(item, targetPath);
+          }
+          completed++;
+        } catch (error) {
+          failures.push({ item: item, reason: this.explain(error as Error) });
+        }
+      }
+      if (completed) {
+        this.recentDestinations = [folder, ...this.recentDestinations.filter((path: string): boolean => path !== folder)]
+          .slice(0, 5);
+        this.saveLibrary();
+        await this.refreshView();
+      }
+    } catch (error) {
+      this.relocationError = this.explain(error as Error);
+      return;
+    } finally {
+      this.toolBusy = false;
+    }
+    this.relocationFailures = failures;
+    this.relocationSummary = '已' + (action === 'move' ? '移动 ' : '复制 ') + completed + ' 项 · 跳过 ' + skipped +
+      ' 项 · 失败 ' + failures.length + ' 项';
+    this.title = action === 'move' ? '移动结果' : '复制结果';
+    this.sheet = 'relocation-result';
   }
 
   private makePicker(): picker.DocumentViewPicker {
     return new picker.DocumentViewPicker(this.getUIContext().getHostContext() as common.UIAbilityContext);
+  }
+
+  private async pickDownloadTarget(name: string, deferCreate: boolean): Promise<string> {
+    const options = new picker.DocumentSaveOptions();
+    options.newFileNames = [name];
+    if (deferCreate) {
+      options.autoCreateEmptyFile = false;
+    }
+    options.defaultFilePathUri = this.lastDownloadFolder || undefined;
+    let targets: string[];
+    try {
+      targets = await this.makePicker().save(options);
+    } catch (error) {
+      if (!options.defaultFilePathUri) {
+        throw error as Error;
+      }
+      options.defaultFilePathUri = undefined;
+      targets = await this.makePicker().save(options);
+    }
+    return targets[0] ?? '';
+  }
+
+  private rememberDownloadFolder(uri: string): void {
+    if (!uri.startsWith('file://docs/')) {
+      return;
+    }
+    this.lastDownloadFolder = uri.slice(0, uri.lastIndexOf('/'));
+    try {
+      this.settings?.putSync('download-folder-uri', this.lastDownloadFolder);
+      this.settings?.flush().catch(() => {});
+    } catch {
+      // The current application session still remembers the directory.
+    }
+  }
+
+  private canAuthorizeDownloadFolder(): boolean {
+    return deviceInfo.sdkApiVersion >= 26 &&
+      canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection') &&
+      canIUse('SystemCapability.FileManagement.AppFileService.FolderAuthorization');
+  }
+
+  private downloadFolderPolicy(uri: string): fileShare.PolicyInfo {
+    return { uri: uri, operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE |
+      fileShare.OperationMode.CREATE_MODE | fileShare.OperationMode.RENAME_MODE };
+  }
+
+  private async configureDownloadFolder(): Promise<void> {
+    if (this.downloadDirectoryBusy || !this.canAuthorizeDownloadFolder()) {
+      return;
+    }
+    this.downloadDirectoryBusy = true;
+    this.downloadDirectoryNote = '';
+    try {
+      const options = new picker.DocumentSelectOptions();
+      options.selectMode = picker.DocumentSelectMode.FOLDER;
+      options.maxSelectNumber = 1;
+      const folders = await this.makePicker().select(options);
+      const folder = folders[0];
+      if (!folder) {
+        return;
+      }
+      if (!folder.startsWith('file://docs/')) {
+        throw new Error('此目录无法获得保存授权。');
+      }
+      if (folder !== this.directDownloadFolder) {
+        await fileShare.persistPermission([this.downloadFolderPolicy(folder)]);
+        await this.setDownloadFolder(folder);
+      }
+    } catch {
+      this.downloadDirectoryNote = '系统未授予目录权限，下载时仍可选择保存位置。';
+    } finally {
+      this.downloadDirectoryBusy = false;
+    }
+  }
+
+  private async setDownloadFolder(folder: string): Promise<void> {
+    const previous = this.directDownloadFolder;
+    this.settings?.putSync('direct-download-folder', folder);
+    await this.settings?.flush();
+    this.directDownloadFolder = folder;
+    if (previous && previous !== folder) {
+      await fileShare.revokePermission([this.downloadFolderPolicy(previous)]).catch(() => {});
+    }
+  }
+
+  private async authorizedDownloadTarget(name: string): Promise<string> {
+    const folder = this.directDownloadFolder;
+    if (!folder || !this.canAuthorizeDownloadFolder() || !validName(name)) {
+      return '';
+    }
+    try {
+      await fileShare.activatePermission([this.downloadFolderPolicy(folder)]);
+      this.lastDownloadFolder = folder;
+      return folder.replace(/\/+$/, '') + '/' + encodeURIComponent(name);
+    } catch {
+      return '';
+    }
   }
 
   private async selectUploads(): Promise<void> {
@@ -1642,29 +1883,65 @@ struct Index {
     const archive = items.length > 1 || items[0].directory;
     const name = items.length > 1 ? '文件空间.zip' : items[0].name + (archive ? '.zip' : '');
     const label = '下载 · ' + name;
-    const control = this.beginTransfer(label);
+    const control = this.beginTransfer('选择保存位置');
     const temp = this.temporary();
+    const deferCreate = deviceInfo.sdkApiVersion >= 23 &&
+      canIUse('SystemCapability.FileManagement.UserFileService.FolderSelection');
+    let destination: fs.File | undefined;
     try {
+      const direct = await this.authorizedDownloadTarget(name);
+      let target = direct || await this.pickDownloadTarget(name, deferCreate);
+      control.check();
+      if (!target) {
+        this.endTransfer();
+        return;
+      }
+      if (!direct) {
+        this.rememberDownloadFolder(target);
+      }
+      if (!direct && !deferCreate) {
+        // Hold the picker-authorized descriptor across a lock or a background transition.
+        destination = await fs.open(target, fs.OpenMode.WRITE_ONLY);
+      }
+      this.transferLabel = label;
       await this.prepareBackground(control);
       await this.service.download(items, temp, control, (progress: number) => { this.fraction = progress; },
         (done: number, total: number) => { this.updateTransferBytes(done, total); });
-      await this.releaseBackground(control);
-      this.transferLabel = '选择保存位置';
-      this.transferSpeed = 0;
-      await control.waitUntilForeground();
-      const options = new picker.DocumentSaveOptions();
-      options.newFileNames = [name];
-      const targets = await this.makePicker().save(options);
       control.check();
-      if (!targets.length) {
-        this.finishTransfer(label, '已取消保存。', false);
-        return;
+      let savedDirectly = false;
+      if (direct) {
+        try {
+          await fs.moveFile(temp, new fileUri.FileUri(direct).path, 1);
+          savedDirectly = true;
+        } catch {
+          target = '';
+        }
       }
-      const destination = await fs.open(targets[0], fs.OpenMode.WRITE_ONLY | fs.OpenMode.TRUNC);
-      try {
+      if (!savedDirectly && !destination) {
+        try {
+          if (!target) {
+            throw new Error('需要确认保存位置。');
+          }
+          destination = await fs.open(target, fs.OpenMode.WRITE_ONLY | fs.OpenMode.CREATE);
+        } catch {
+          await this.releaseBackground(control);
+          this.transferLabel = '重新选择保存位置';
+          this.transferSpeed = 0;
+          await control.waitUntilForeground();
+          target = await this.pickDownloadTarget(name, false);
+          control.check();
+          if (!target) {
+            this.finishTransfer(label, '已取消保存。', false);
+            return;
+          }
+          this.rememberDownloadFolder(target);
+          destination = await fs.open(target, fs.OpenMode.WRITE_ONLY);
+        }
+      }
+      if (destination) {
         await fs.copyFile(temp, destination.fd);
-      } finally {
         await fs.close(destination);
+        destination = undefined;
       }
       this.forgetTransferFailure(retryId);
       this.finishTransfer(label, '已保存到所选位置。', true);
@@ -1678,6 +1955,9 @@ struct Index {
       this.finishTransfer(label, detail, false, control.cancelled ? undefined : items.slice());
       this.status = detail;
     } finally {
+      if (destination) {
+        await fs.close(destination).catch(() => {});
+      }
       await fs.unlink(temp).catch(() => {});
     }
   }
@@ -2340,7 +2620,13 @@ struct Index {
         }, this.kind !== '全部' || this.modifiedDays > 0 || this.minimumBytes > 0)
         this.iconButton($r('app.media.ui_refresh'), '刷新', () => { this.refreshView(); })
       }.width('100%')
-      if (this.filter.trim() && this.library !== 'search') {
+      if (this.library === 'search' || (this.library === 'folder' && this.filter.trim())) {
+        Row({ space: 7 }) {
+          this.action('当前文件夹', () => { this.searchCurrentFolder(); }, this.library === 'folder')
+          this.action('全部文件', () => { this.searchEverywhere(this.filter); }, this.library === 'search')
+          Blank()
+        }.width('100%')
+      } else if (this.filter.trim()) {
         Row({ space: 8 }) {
           Text('当前结果 ' + this.visible().length + ' 项').fontSize(12).fontColor(MUTED).layoutWeight(1)
           this.action('搜索全部文件', () => { this.searchEverywhere(this.filter); })
@@ -2383,14 +2669,6 @@ struct Index {
             }, (crumb: Breadcrumb): string => crumb.path)
           }
         }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
-      }
-      if (this.clipboardCount && this.library === 'folder') {
-        Row({ space: 7 }) {
-          Text('待' + (this.clipboardAction === 'move' ? '移动 ' : '复制 ') + this.clipboardCount + ' 项')
-            .fontColor(INK).fontSize(13).layoutWeight(1)
-          this.action('粘贴到此处', () => { this.paste(); }, true)
-          this.action('取消', () => { this.clipboard = []; this.clipboardCount = 0; })
-        }.width('100%')
       }
       Row({ space: FILE_COLUMN_GAP }) {
         if (this.selecting) {
@@ -2455,6 +2733,9 @@ struct Index {
         }
       }.width('100%')
       this.fileName(item)
+      if (this.library === 'search') {
+        this.searchResultPath(item)
+      }
       Row() {
         Text(item.directory ? '文件夹' : sizeLabel(item.size)).fontSize(12).fontColor(MUTED).layoutWeight(1)
         Button() {
@@ -2463,7 +2744,7 @@ struct Index {
           .backgroundColor(Color.Transparent).accessibilityText(item.name + ' 的操作')
           .onClick(() => { this.showDetails(item); })
       }.width('100%')
-    }.width('100%').height(132).padding({ left: 10, right: 8, top: 7, bottom: 6 })
+    }.width('100%').height(this.library === 'search' ? 152 : 132).padding({ left: 10, right: 8, top: 7, bottom: 6 })
       .backgroundColor(this.selection.includes(item.path) ? PALE_BLUE : '#F4F8FD').borderRadius(15)
       .gesture(LongPressGesture().onAction(() => { this.toggle(item); }))
   }
@@ -2480,6 +2761,15 @@ struct Index {
   }
 
   @Builder
+  searchResultPath(item: FileItem) {
+    Button(parentPath(item.path)).type(ButtonType.Normal).width('100%').height(26).padding(0)
+      .fontSize(12).fontColor(BLUE).backgroundColor(Color.Transparent).align(Alignment.Start)
+      .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
+      .accessibilityText('打开所在目录 ' + parentPath(item.path))
+      .onClick(() => { this.browse(parentPath(item.path)); })
+  }
+
+  @Builder
   fileRow(item: FileItem) {
     Row({ space: FILE_COLUMN_GAP }) {
       if (this.selecting) {
@@ -2488,7 +2778,9 @@ struct Index {
       this.fileIcon(item)
       Column({ space: 4 }) {
         this.fileName(item)
-        if (this.library !== 'folder') {
+        if (this.library === 'search') {
+          this.searchResultPath(item)
+        } else if (this.library !== 'folder') {
           Text(parentPath(item.path)).fontSize(11).fontColor(MUTED).maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
         }
@@ -2718,6 +3010,10 @@ struct Index {
           this.settingsRow('账号管理', this.username || '尚未登录', () => { this.settingsPage = 'account'; })
           this.sectionLabel('文件与传输')
           this.settingsRow('显示与排序', this.grid ? '网格视图' : '列表视图', () => { this.settingsPage = 'appearance'; })
+          if (this.canAuthorizeDownloadFolder()) {
+            this.settingsRow('下载位置', this.directDownloadFolder ? '保存到已授权目录' : '每次选择位置',
+              () => { this.downloadDirectoryNote = ''; this.settingsPage = 'downloads'; })
+          }
           this.settingsRow('传输记录', this.history.length + ' 条记录', () => {
             this.settingsPage = ''; this.openTransfers();
           })
@@ -2728,6 +3024,21 @@ struct Index {
           this.settingsRow('版本更新', this.pendingUpdate ? '已下载，等待签名' :
             this.updateBusy && this.updateNote ? '正在准备更新' : '当前版本 v' + this.installedVersion,
             () => { this.showUpdates(); })
+        } else if (this.settingsPage === 'downloads') {
+          this.sectionLabel('下载保存位置')
+          Text(this.directDownloadFolder ? new fileUri.FileUri(this.directDownloadFolder).name : '每次下载前选择位置')
+            .fontSize(15).fontColor(INK).width('100%')
+          Button(this.downloadDirectoryBusy ? '正在授权…' : '选择固定目录').height(42)
+            .fontColor(WHITE).backgroundColor(BLUE).enabled(!this.downloadDirectoryBusy)
+            .onClick(() => { this.configureDownloadFolder(); })
+          if (this.directDownloadFolder) {
+            this.action('每次选择位置', () => {
+              this.setDownloadFolder('').catch(() => { this.downloadDirectoryNote = '无法保存设置，请重试。'; });
+            })
+          }
+          if (this.downloadDirectoryNote) {
+            Text(this.downloadDirectoryNote).fontSize(13).fontColor(MUTED).width('100%')
+          }
         } else if (this.settingsPage === 'server') {
           this.sectionLabel('服务器地址')
           TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(51).fontColor(INK)
@@ -2775,7 +3086,7 @@ struct Index {
             .height(44).margin({ right: 2 })
           if (this.selection.length) {
             this.action('下载', () => { this.download(this.chosen()); }, true)
-            this.action('移动', () => { this.stage(this.chosen(), 'move'); this.endSelection(); })
+            this.action('移动', () => { this.stage(this.chosen(), 'move'); })
             this.action('删除', () => { this.askDelete(this.chosen()); })
             this.action('更多', () => { this.title = '批量操作'; this.sheet = 'batch'; })
           }
@@ -2826,7 +3137,7 @@ struct Index {
         }.width(40).height(40).borderRadius(11).backgroundColor(PAPER)
       }
       Column({ space: 4 }) {
-        Text(this.sheet === 'details' ? item.name : this.sheet === 'file-organize' ? '整理文件' : '更多操作')
+        Text(this.sheet === 'details' ? item.name : '更多操作')
           .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).width('100%')
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
         Text(this.sheet === 'details'
@@ -2848,20 +3159,22 @@ struct Index {
       Scroll() {
         Column() {
           if (this.sheet === 'details') {
+            if (this.previewFormat(item) && !item.directory) {
+              this.fileActionRow('预览', () => { this.showPreview(item); })
+              this.fileActionDivider()
+            }
             this.fileActionRow(item.directory ? '下载文件夹' : '下载', () => { this.download([item]); }, false, true)
             this.fileActionDivider()
             if (!item.directory) {
               this.fileActionRow('分享', () => { this.openWith(item, true); })
               this.fileActionDivider()
             }
+            this.fileActionRow('重命名', () => { this.showForm('rename', '重命名', item.name); })
+            this.fileActionDivider()
+            this.fileActionRow('更多', () => { this.sheet = 'file-more'; }, true)
+          } else {
             this.fileActionRow(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
               () => { this.favorite(item); })
-            this.fileActionDivider()
-            this.fileActionRow('整理文件', () => { this.sheet = 'file-organize'; }, true)
-            this.fileActionDivider()
-            this.fileActionRow('更多操作', () => { this.sheet = 'file-more'; }, true)
-          } else if (this.sheet === 'file-organize') {
-            this.fileActionRow('重命名', () => { this.showForm('rename', '重命名', item.name); })
             this.fileActionDivider()
             this.fileActionRow('复制', () => { this.stage([item], 'copy'); })
             this.fileActionDivider()
@@ -2875,13 +3188,7 @@ struct Index {
               this.fileActionRow('压缩', () => { this.showArchive([item]); })
             }
             this.fileActionDivider()
-            this.fileActionRow('删除', () => { this.askDelete([item]); }, false, false, true)
-          } else {
             if (!item.directory) {
-              if (this.previewFormat(item)) {
-                this.fileActionRow('预览', () => { this.showPreview(item); })
-                this.fileActionDivider()
-              }
               this.fileActionRow('保存离线', () => { this.saveOffline(item); })
               this.fileActionDivider()
               this.fileActionRow('用其他应用打开', () => { this.openWith(item); })
@@ -2897,6 +3204,9 @@ struct Index {
           }
         }.width('100%').border({ width: 1, color: LINE }).borderRadius(12).clip(true)
       }.width('100%').constraintSize({ maxHeight: 335 }).scrollBar(BarState.Auto)
+      if (this.sheet === 'details') {
+        this.fileActionRow('删除', () => { this.askDelete([item]); }, false, false, true)
+      }
     }.width('100%').constraintSize({ maxWidth: 520 }).padding({ left: 16, right: 16, top: 10, bottom: 18 })
       .backgroundColor(WHITE).borderRadius({ topLeft: 22, topRight: 22 })
   }
@@ -2970,6 +3280,95 @@ struct Index {
   }
 
   @Builder
+  relocationPicker() {
+    Row({ space: 8 }) {
+      Text(this.relocationFolder === '/' ? '全部文件' : this.relocationFolder)
+        .fontSize(14).fontColor(INK).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+      if (this.relocationFolder !== '/') {
+        this.action('上一级', () => { this.openRelocationFolder(parentPath(this.relocationFolder)); })
+      }
+    }.width('100%').padding({ left: 10, right: 6 }).backgroundColor(PALE_BLUE).borderRadius(10)
+    if (this.relocationLoading) {
+      LoadingProgress().width(28).height(28).color(BLUE)
+    } else if (this.relocationError) {
+      Text(this.relocationError).fontSize(13).fontColor('#8E3725').width('100%')
+      this.action('重新读取目录', () => { this.openRelocationFolder(this.relocationFolder); })
+    }
+    Scroll() {
+      Column({ space: 6 }) {
+        if (this.recentDestinations.length) {
+          this.sectionLabel('最近使用')
+          ForEach(this.recentDestinations, (folder: string) => {
+            this.settingsRow(folder === '/' ? '全部文件' : folder, '', () => { this.openRelocationFolder(folder); })
+          }, (folder: string): string => folder)
+        }
+        if (this.relocationFolders.length) {
+          this.sectionLabel('子文件夹')
+          ForEach(this.relocationFolders, (folder: FileItem) => {
+            this.settingsRow(folder.name, '', () => { this.openRelocationFolder(folder.path); })
+          }, (folder: FileItem): string => folder.path)
+        } else if (!this.relocationLoading && !this.relocationError) {
+          Text('没有子文件夹').fontSize(13).fontColor(MUTED).width('100%').padding(8)
+        }
+      }.width('100%')
+    }.width('100%').constraintSize({ maxHeight: 272 })
+    if (invalidDestination(this.relocationFolder, this.relocating, this.relocationAction)) {
+      Text('请选择其他目录。').fontSize(13).fontColor(MUTED).width('100%')
+    }
+    Button(this.toolBusy ? '处理中…' : (this.relocationAction === 'move' ? '移动' : '复制') +
+      ' ' + this.relocating.length + ' 项到这里').height(44).width('100%').backgroundColor(BLUE).fontColor(WHITE)
+      .enabled(!this.toolBusy && !this.relocationLoading && !this.relocationError &&
+        !invalidDestination(this.relocationFolder, this.relocating, this.relocationAction))
+      .onClick(() => { this.confirmRelocation(); })
+  }
+
+  @Builder
+  relocationConflictPicker() {
+    Text(this.relocationFolder).fontSize(13).fontColor(MUTED).width('100%')
+    Scroll() {
+      Column({ space: 7 }) {
+        ForEach(this.relocationClashes, (item: FileItem) => {
+          Text(item.name).fontSize(14).fontColor(INK).width('100%')
+        }, (item: FileItem): string => item.path)
+      }.padding(10).width('100%')
+    }.width('100%').constraintSize({ maxHeight: 172 }).backgroundColor(WHITE).borderRadius(10)
+    Text('替换仅用于同名文件。文件夹可以跳过或保留两份。').fontSize(13).fontColor(MUTED).width('100%')
+    if (this.relocationError) {
+      Text(this.relocationError).fontSize(13).fontColor('#8E3725').width('100%')
+    }
+    if (this.toolBusy) {
+      Text('正在处理…').fontSize(14).fontColor(BLUE).width('100%')
+    } else {
+      Row({ space: 7 }) {
+        this.action('跳过同名', () => { this.applyRelocation('skip'); })
+        this.action('保留两份', () => { this.applyRelocation('keep'); }, true)
+        this.action('替换文件', () => { this.applyRelocation('replace'); })
+      }.width('100%')
+      this.action('返回选目录', () => { this.backToDestination(); })
+    }
+  }
+
+  @Builder
+  relocationResult() {
+    Text(this.relocationSummary).fontSize(14).fontColor(INK).width('100%')
+    if (this.relocationFailures.length) {
+      Scroll() {
+        Column({ space: 9 }) {
+          ForEach(this.relocationFailures, (failure: RelocationFailure) => {
+            Text(failure.item.name).fontSize(14).fontColor(INK).width('100%')
+            Text(failure.reason).fontSize(12).fontColor('#8E3725').width('100%')
+          }, (failure: RelocationFailure): string => failure.item.path)
+        }.width('100%').padding(10)
+      }.width('100%').constraintSize({ maxHeight: 215 }).backgroundColor(WHITE).borderRadius(10)
+      this.action('重试失败项', () => {
+        this.relocating = this.relocationFailures.map((failure: RelocationFailure): FileItem => failure.item);
+        this.backToDestination();
+        this.openRelocationFolder(this.relocationFolder);
+      }, true)
+    }
+  }
+
+  @Builder
   modalSurface() {
     Stack({ alignContent: Alignment.Bottom }) {
       Column().width('100%').height('100%').backgroundColor('#66132943').onClick(() => { this.closeSheet(); })
@@ -2983,7 +3382,13 @@ struct Index {
             this.action('关闭', () => { this.closeSheet(); })
           }.width('100%')
         }
-        if (this.sheet === 'sort') {
+        if (this.sheet === 'relocation') {
+          this.relocationPicker()
+        } else if (this.sheet === 'relocation-conflicts') {
+          this.relocationConflictPicker()
+        } else if (this.sheet === 'relocation-result') {
+          this.relocationResult()
+        } else if (this.sheet === 'sort') {
           Row({ space: 8 }) {
             ForEach(['名称', '最新', '大小'], (option: string) => {
               this.action(option, () => {

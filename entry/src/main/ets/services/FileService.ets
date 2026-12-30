@@ -47,6 +47,7 @@ interface MoveItem {
   toSource: string;
   fromPath: string;
   toPath: string;
+  message?: string;
 }
 
 interface MoveRequest {
@@ -58,6 +59,22 @@ interface MoveRequest {
 
 interface OperationResult {
   failed?: MoveItem[];
+}
+
+function moveFailure(message: string): string {
+  if (/access denied|permission|read.only/i.test(message)) {
+    return '没有权限执行操作。';
+  }
+  if (/does not exist|no such file|not found/i.test(message)) {
+    return '源文件或目标目录已不存在。';
+  }
+  if (/quota|no space|storage/i.test(message)) {
+    return '目标空间不足或已达到配额。';
+  }
+  if (/exist|not empty/i.test(message)) {
+    return '目标已存在同名项目。';
+  }
+  return '服务器未能完成该项目。';
 }
 
 export class ApiError extends Error {
@@ -315,12 +332,13 @@ export class FileService {
     await this.request(http.RequestMethod.DELETE, this.fileRoute(item.path));
   }
 
-  async move(items: FileItem[], destinations: string[], action: string): Promise<void> {
+  async move(items: FileItem[], destinations: string[], action: string, overwrite: boolean = false,
+    preserveExisting: boolean = false): Promise<void> {
     await this.renewIfNeeded();
     const entries = items.map((item: FileItem, index: number): MoveItem => ({
       fromSource: this.source, toSource: this.source, fromPath: item.path, toPath: destinations[index]
     }));
-    const body: MoveRequest = { action: action, items: entries, overwrite: false, rename: false };
+    const body: MoveRequest = { action: action, items: entries, overwrite: overwrite, rename: preserveExisting };
     const headers: rcp.RequestHeaders = { 'Content-Type': 'application/json' };
     if (this.cookie) {
       headers['Cookie'] = this.cookie;
@@ -329,11 +347,20 @@ export class FileService {
     try {
       const request = new rcp.Request(this.server + '/api/resources', 'PATCH', headers, JSON.stringify(body));
       const reply = await session.fetch(request);
-      checkStatus(reply.statusCode);
-      if (reply.statusCode === 207) {
-        const result = JSON.parse(reply.toString() ?? '{}') as OperationResult;
-        throw new Error((result.failed?.length ?? 0) + ' 项操作失败，请刷新查看结果。');
+      if (reply.statusCode === 207 || reply.statusCode === 500) {
+        let result: OperationResult | undefined;
+        try {
+          result = JSON.parse(reply.toString() ?? '{}') as OperationResult;
+        } catch {
+          // A proxy may return an HTML error page.
+        }
+        const failed = result?.failed ?? [];
+        if (failed.length) {
+          throw new Error(items.length === 1 ? moveFailure(failed[0].message ?? '') :
+            failed.length + ' 项操作失败，请刷新查看结果。');
+        }
       }
+      checkStatus(reply.statusCode);
     } finally {
       session.close();
     }
