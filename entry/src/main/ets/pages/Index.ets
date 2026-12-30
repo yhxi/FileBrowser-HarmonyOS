@@ -7,7 +7,7 @@ import { fileIo as fs, fileUri, picker } from '@kit.CoreFileKit';
 import { pdfService, pdfViewManager, PdfView } from '@kit.PDFKit';
 import { systemShare } from '@kit.ShareKit';
 import { ApiError, DEFAULT_SOURCE, FileItem, FileService, TransferControl, childPath, parentPath } from '../services/FileService';
-import { UpdatePackage, UpdateService } from '../services/UpdateService';
+import { UpdatePackage, UpdateService, releaseNotes } from '../services/UpdateService';
 import { Breadcrumb, FILE_TYPES, availableName, breadcrumbs, displayFiles, fileType, isArchive, nameParts } from '../services/Library';
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 import { DirectorySummary, RenameTarget, TypeCount, buildRenames, fileCsv, filterAdvanced, summarize, validName } from '../services/FileTools';
@@ -25,6 +25,27 @@ const FILE_ICON_WIDTH = 32;
 const FILE_SIZE_WIDTH = 54;
 const FILE_MENU_WIDTH = 32;
 const FILE_COLUMN_GAP = 5;
+
+@Component
+struct BottomDestination {
+  icon: Resource = $r('app.media.ui_folder');
+  label: string = '';
+  @Prop active: boolean = false;
+  onActivate: () => void = () => {};
+
+  build() {
+    Button() {
+      Column({ space: 3 }) {
+        Image(this.icon).width(20).height(20).opacity(this.active ? 1 : 0.63)
+        Text(this.label).fontSize(11).fontColor(this.active ? BLUE : MUTED)
+          .fontWeight(this.active ? FontWeight.Bold : FontWeight.Medium)
+      }.width('100%')
+    }.type(ButtonType.Normal).layoutWeight(1).height(51).padding(0).borderRadius(10)
+      .stateEffect(false).backgroundColor(this.active ? PALE_BLUE : WHITE)
+      .accessibilityText(this.active ? this.label + '，当前页面' : this.label)
+      .onClick(() => { this.onActivate(); })
+  }
+}
 
 function sizeLabel(bytes: number): string {
   if (bytes < 1024) {
@@ -162,9 +183,11 @@ struct Index {
   @State settingsError: string = '';
   @State installedVersion: string = '';
   @State pendingUpdate?: UpdatePackage = undefined;
-  @State offeredUpdate?: UpdatePackage = undefined;
   @State updateBusy: boolean = false;
   @State updateNote: string = '';
+  @State updatePercent: number = -1;
+  @State latestVersion: string = '';
+  @State latestNotes: string = '';
   @State library: string = 'folder';
   @State favorites: FileItem[] = [];
   @State recent: FileItem[] = [];
@@ -227,7 +250,10 @@ struct Index {
       this.updater = new UpdateService(context, store);
       this.installedVersion = this.updater.installedVersion;
       this.pendingUpdate = await this.updater.restore();
-      if (!this.pendingUpdate) {
+      if (this.pendingUpdate) {
+        this.latestVersion = this.pendingUpdate.version;
+        this.latestNotes = releaseNotes(this.pendingUpdate.notes);
+      } else {
         this.checkUpdate(true);
       }
     } catch {
@@ -368,41 +394,42 @@ struct Index {
   }
 
   private async checkUpdate(silent: boolean = false): Promise<void> {
-    if (!this.updater || this.updateBusy || this.pendingUpdate) {
+    const updater = this.updater;
+    if (!updater || this.updateBusy || this.pendingUpdate) {
       return;
     }
     this.updateBusy = true;
     this.updateNote = '';
+    this.updatePercent = -1;
     try {
-      this.offeredUpdate = await this.updater.check();
-      if (!this.offeredUpdate && !silent) {
-        this.updateNote = '已是最新版本。';
+      const release = await updater.check();
+      this.latestVersion = release?.version ?? '';
+      this.latestNotes = release?.notes ?? '';
+      const update = release?.update;
+      if (!update) {
+        if (!silent || this.sheet === 'updates') {
+          this.updateNote = '已是最新版本。';
+        }
+        return;
       }
-    } catch (error) {
-      if (!silent || this.sheet === 'updates') {
-        this.updateNote = (error as Error).message || '无法连接 GitHub，请稍后重试。';
-      }
-    } finally {
-      this.updateBusy = false;
-    }
-  }
-
-  private async downloadUpdate(): Promise<void> {
-    const update = this.offeredUpdate;
-    if (!this.updater || !update || this.updateBusy || this.pendingUpdate) {
-      return;
-    }
-    this.updateBusy = true;
-    this.updateNote = '正在下载并校验更新包…';
-    try {
-      await this.updater.download(update);
+      this.updatePercent = 0;
+      this.updateNote = '正在下载 v' + update.version;
+      await updater.download(update, (received: number): void => {
+        const percent = Math.min(99, Math.floor(100 * received / update.bytes));
+        this.updatePercent = Math.max(this.updatePercent, percent);
+      }, (): void => {
+        this.updatePercent = 100;
+        this.updateNote = '正在校验更新包…';
+      });
       this.pendingUpdate = update;
-      this.offeredUpdate = undefined;
       this.updateNote = '';
     } catch (error) {
-      this.updateNote = (error as Error).message || '更新下载失败，请重试。';
+      const wasPreparing = this.updateNote.length > 0;
+      this.updateNote = !silent || this.sheet === 'updates' || wasPreparing
+        ? ((error as Error).message || '无法完成更新，请重新检查。') : '';
     } finally {
       this.updateBusy = false;
+      this.updatePercent = -1;
     }
   }
 
@@ -437,7 +464,11 @@ struct Index {
 
   onBackPress(): boolean {
     if (this.sheet) {
-      this.closeSheet();
+      if (this.sheet === 'file-organize' || this.sheet === 'file-more') {
+        this.sheet = 'details';
+      } else {
+        this.closeSheet();
+      }
       return true;
     }
     if (this.settingsPage) {
@@ -943,6 +974,10 @@ struct Index {
     this.active = item;
     this.title = item.name;
     this.sheet = 'details';
+  }
+
+  private isFileActionSheet(): boolean {
+    return this.sheet === 'details' || this.sheet === 'file-organize' || this.sheet === 'file-more';
   }
 
   private closeSheet(): void {
@@ -1999,10 +2034,8 @@ struct Index {
         if (this.status) {
           Text(this.status).fontSize(13).fontColor(this.testPassed ? '#117653' : '#9D402F').width('100%')
         }
-        if (this.serverOrigin && (this.pendingUpdate || this.offeredUpdate)) {
-          this.action(this.pendingUpdate ? '打开更新包' : '发现新版本', () => {
-            if (this.pendingUpdate) { this.openUpdate(); } else { this.showUpdates(); }
-          })
+        if (this.serverOrigin && this.pendingUpdate) {
+          this.action('打开更新包', () => { this.openUpdate(); })
         }
       }.width('100%').constraintSize({ maxWidth: 460 }).padding({ left: 23, right: 23, top: 42, bottom: 28 })
     }.width('100%').height('100%').align(Alignment.Top)
@@ -2047,7 +2080,7 @@ struct Index {
             .fontSize(22).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
         }
         this.iconButton($r('app.media.ui_settings'), '设置', () => { this.settingsPage = 'home'; },
-          !!this.pendingUpdate || !!this.offeredUpdate)
+          !!this.pendingUpdate)
       }.width('100%').height(42)
       if (this.tab === 'files') {
         Row({ space: 9 }) {
@@ -2384,8 +2417,9 @@ struct Index {
             this.settingsPage = ''; this.tab = 'offline';
           })
           this.sectionLabel('应用与版本')
-          this.settingsRow('版本更新', this.pendingUpdate ? '已下载，等待签名' : this.offeredUpdate ?
-            '发现 v' + this.offeredUpdate.version : '当前版本 v' + this.installedVersion, () => { this.showUpdates(); })
+          this.settingsRow('版本更新', this.pendingUpdate ? '已下载，等待签名' :
+            this.updateBusy && this.updateNote ? '正在准备更新' : '当前版本 v' + this.installedVersion,
+            () => { this.showUpdates(); })
         } else if (this.settingsPage === 'server') {
           this.sectionLabel('服务器地址')
           TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(51).fontColor(INK)
@@ -2452,83 +2486,143 @@ struct Index {
   }
 
   @Builder
-  details(item: FileItem) {
-    Scroll() {
-      Column({ space: 7 }) {
-        Text((item.directory ? '文件夹' : sizeLabel(item.size)) + (item.modified ? '  ·  ' + item.modified.slice(0, 10) : ''))
-          .fontSize(13).fontColor(MUTED).width('100%')
-        this.sectionLabel('查看与校验')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
-          this.action('文件属性', () => { this.beginTool('properties', '文件属性'); })
-          if (!item.directory && this.previewFormat(item)) {
-            this.action('预览', () => { this.showPreview(item); })
-          }
-          if (!item.directory) {
-            this.action('SHA-256 校验', () => { this.checkFileContent([item]); })
-          }
-        }.width('100%')
-        this.sectionLabel('保存与分享')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
-          this.action('下载', () => { this.download([item]); }, true)
-          if (!item.directory) {
-            this.action('保存离线', () => { this.saveOffline(item); })
-            this.action('系统分享', () => { this.openWith(item, true); })
-            this.action('用其他应用打开', () => { this.openWith(item); })
-          }
-        }.width('100%')
-        this.sectionLabel('整理')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(7), cross: LengthMetrics.vp(6) } }) {
-          this.action(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
-            () => { this.favorite(item); })
-          this.action('重命名', () => { this.showForm('rename', '重命名', item.name); })
-          this.action('复制', () => { this.stage([item], 'copy'); })
-          this.action('移动', () => { this.stage([item], 'move'); })
-          if (this.library !== 'folder') {
-            this.action('所在目录', () => { this.closeSheet(); this.browse(parentPath(item.path)); })
-          }
-          if (!item.directory && isArchive(item.name)) {
-            this.action('解压', () => {
-              this.showForm('extract', '解压到同级目录', item.name.replace(/\.(zip|tar\.gz|tgz)$/i, '') + '-解压');
-            })
-          } else {
-            this.action('压缩', () => { this.showArchive([item]); })
-          }
-          this.action('删除', () => { this.askDelete([item]); })
-        }.width('100%')
-      }.width('100%')
-    }.width('100%').constraintSize({ maxHeight: 435 })
+  fileActionRow(label: string, run: () => void, next: boolean = false, emphasis: boolean = false,
+    destructive: boolean = false) {
+    Button() {
+      Row({ space: 10 }) {
+        Text(label).fontSize(15).fontWeight(emphasis ? FontWeight.Medium : FontWeight.Regular)
+          .fontColor(destructive ? '#B72D36' : emphasis ? BLUE : INK).layoutWeight(1)
+        if (next) {
+          Text('›').fontSize(22).fontColor(MUTED)
+        }
+      }.width('100%').height(48).padding({ left: 13, right: 13 })
+    }.type(ButtonType.Normal).width('100%').height(48).padding(0).borderRadius(0)
+      .backgroundColor(WHITE).accessibilityText(label).onClick(run)
   }
 
   @Builder
-  bottomLabel(icon: Resource, label: string, selected: boolean, run: () => void) {
-    Button() {
-      Column({ space: 3 }) {
-        Image(icon).width(20).height(20).opacity(selected ? 1 : 0.63)
-        Text(label).fontSize(11).fontColor(selected ? BLUE : MUTED)
-          .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
+  fileActionDivider() {
+    Row().width('100%').height(1).backgroundColor(LINE)
+  }
+
+  @Builder
+  fileActionHeader(item: FileItem) {
+    Row({ space: 10 }) {
+      if (this.sheet !== 'details') {
+        Button('‹').type(ButtonType.Normal).height(44).width(44).padding(0).borderRadius(11)
+          .fontSize(25).fontColor(INK).backgroundColor(PAPER)
+          .accessibilityText('返回文件操作').onClick(() => { this.sheet = 'details'; })
+      } else {
+        Stack() {
+          Image(this.itemIcon(item)).width(24).height(24)
+        }.width(40).height(40).borderRadius(11).backgroundColor(PAPER)
       }
-    }.type(ButtonType.Normal).layoutWeight(1).height(51).padding(0).borderRadius(10)
-      .backgroundColor(selected ? PALE_BLUE : WHITE).accessibilityText(label).onClick(run)
+      Column({ space: 4 }) {
+        Text(this.sheet === 'details' ? item.name : this.sheet === 'file-organize' ? '整理文件' : '更多操作')
+          .fontSize(17).fontWeight(FontWeight.Bold).fontColor(INK).width('100%')
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.sheet === 'details'
+          ? (item.directory ? '文件夹' : sizeLabel(item.size)) + (item.modified ? '  ·  ' + item.modified.slice(0, 10) : '')
+          : item.name).fontSize(12).fontColor(MUTED).width('100%')
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }.layoutWeight(1)
+      Button('×').type(ButtonType.Normal).height(44).width(44).padding(0).borderRadius(11)
+        .fontSize(22).fontColor(MUTED).backgroundColor(PAPER).accessibilityText('关闭文件操作')
+        .onClick(() => { this.closeSheet(); })
+    }.width('100%')
+  }
+
+  @Builder
+  fileActions(item: FileItem) {
+    Column({ space: 12 }) {
+      Row().width(32).height(4).borderRadius(2).backgroundColor('#CCD7E4')
+      this.fileActionHeader(item)
+      Scroll() {
+        Column() {
+          if (this.sheet === 'details') {
+            this.fileActionRow(item.directory ? '下载文件夹' : '下载', () => { this.download([item]); }, false, true)
+            this.fileActionDivider()
+            if (!item.directory) {
+              this.fileActionRow('分享', () => { this.openWith(item, true); })
+              this.fileActionDivider()
+            }
+            this.fileActionRow(this.favorites.some((entry: FileItem) => entry.path === item.path) ? '取消收藏' : '收藏',
+              () => { this.favorite(item); })
+            this.fileActionDivider()
+            this.fileActionRow('整理文件', () => { this.sheet = 'file-organize'; }, true)
+            this.fileActionDivider()
+            this.fileActionRow('更多操作', () => { this.sheet = 'file-more'; }, true)
+          } else if (this.sheet === 'file-organize') {
+            this.fileActionRow('重命名', () => { this.showForm('rename', '重命名', item.name); })
+            this.fileActionDivider()
+            this.fileActionRow('复制', () => { this.stage([item], 'copy'); })
+            this.fileActionDivider()
+            this.fileActionRow('移动', () => { this.stage([item], 'move'); })
+            this.fileActionDivider()
+            if (!item.directory && isArchive(item.name)) {
+              this.fileActionRow('解压', () => {
+                this.showForm('extract', '解压到同级目录', item.name.replace(/\.(zip|tar\.gz|tgz)$/i, '') + '-解压');
+              })
+            } else {
+              this.fileActionRow('压缩', () => { this.showArchive([item]); })
+            }
+            this.fileActionDivider()
+            this.fileActionRow('删除', () => { this.askDelete([item]); }, false, false, true)
+          } else {
+            if (!item.directory) {
+              if (this.previewFormat(item)) {
+                this.fileActionRow('预览', () => { this.showPreview(item); })
+                this.fileActionDivider()
+              }
+              this.fileActionRow('保存离线', () => { this.saveOffline(item); })
+              this.fileActionDivider()
+              this.fileActionRow('用其他应用打开', () => { this.openWith(item); })
+              this.fileActionDivider()
+              this.fileActionRow('SHA-256 校验', () => { this.checkFileContent([item]); }, true)
+              this.fileActionDivider()
+            }
+            if (this.library !== 'folder') {
+              this.fileActionRow('所在目录', () => { this.closeSheet(); this.browse(parentPath(item.path)); })
+              this.fileActionDivider()
+            }
+            this.fileActionRow('文件属性', () => { this.beginTool('properties', '文件属性'); }, true)
+          }
+        }.width('100%').border({ width: 1, color: LINE }).borderRadius(12).clip(true)
+      }.width('100%').constraintSize({ maxHeight: 335 }).scrollBar(BarState.Auto)
+    }.width('100%').constraintSize({ maxWidth: 520 }).padding({ left: 16, right: 16, top: 10, bottom: 18 })
+      .backgroundColor(WHITE).borderRadius({ topLeft: 22, topRight: 22 })
   }
 
   @Builder
   bottomNavigation() {
     Row({ space: 4 }) {
-      this.bottomLabel($r('app.media.ui_folder'), '文件',
-        this.tab === 'files' && (this.library === 'folder' || this.library === 'search'), () => {
+      BottomDestination({
+        icon: $r('app.media.ui_folder'), label: '文件',
+        active: this.tab === 'files' && (this.library === 'folder' || this.library === 'search'),
+        onActivate: () => {
           if (this.tab !== 'files' || this.library !== 'folder') {
             this.tab = 'files'; this.useLibrary('folder');
           }
-        })
-      this.bottomLabel($r('app.media.ui_favorite'), '收藏', this.tab === 'files' && this.library === 'favorites', () => {
-        if (this.library !== 'favorites') { this.useLibrary('favorites'); }
-        this.tab = 'files';
+        }
       })
-      this.bottomLabel($r('app.media.ui_recent'), '最近', this.tab === 'files' && this.library === 'recent', () => {
-        if (this.library !== 'recent') { this.useLibrary('recent'); }
-        this.tab = 'files';
+      BottomDestination({
+        icon: $r('app.media.ui_favorite'), label: '收藏', active: this.tab === 'files' && this.library === 'favorites',
+        onActivate: () => {
+          if (this.library !== 'favorites') { this.useLibrary('favorites'); }
+          this.tab = 'files';
+        }
       })
-      this.bottomLabel($r('app.media.ui_transfers'), '传输', this.tab === 'transfers', () => { this.tab = 'transfers'; })
+      BottomDestination({
+        icon: $r('app.media.ui_recent'), label: '最近', active: this.tab === 'files' && this.library === 'recent',
+        onActivate: () => {
+          if (this.library !== 'recent') { this.useLibrary('recent'); }
+          this.tab = 'files';
+        }
+      })
+      BottomDestination({
+        icon: $r('app.media.ui_transfers'), label: '传输', active: this.tab === 'transfers',
+        onActivate: () => { this.tab = 'transfers'; }
+      })
     }.width('100%').padding({ left: 8, right: 8, top: 4, bottom: 5 })
       .backgroundColor(WHITE).border({ width: { top: 1 }, color: LINE })
   }
@@ -2572,14 +2666,16 @@ struct Index {
     Stack({ alignContent: Alignment.Bottom }) {
       Column().width('100%').height('100%').backgroundColor('#66132943').onClick(() => { this.closeSheet(); })
       Column({ space: 12 }) {
-        Row({ space: 8 }) {
-          Text(this.title).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
-            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-          this.action('关闭', () => { this.closeSheet(); })
-        }.width('100%')
-        if (this.sheet === 'details' && this.active) {
-          this.details(this.active)
-        } else if (this.sheet === 'sort') {
+        if (this.active && this.isFileActionSheet()) {
+          this.fileActions(this.active)
+        } else {
+          Row({ space: 8 }) {
+            Text(this.title).fontSize(21).fontWeight(FontWeight.Bold).fontColor(INK)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
+            this.action('关闭', () => { this.closeSheet(); })
+          }.width('100%')
+        }
+        if (this.sheet === 'sort') {
           Row({ space: 8 }) {
             ForEach(['名称', '最新', '大小'], (option: string) => {
               this.action(option, () => {
@@ -2762,19 +2858,33 @@ struct Index {
               this.action('保存到文件', () => { this.exportUpdate(); })
             }.width('100%')
           } else if (this.updateBusy) {
-            Row({ space: 9 }) {
-              LoadingProgress().width(25).height(25).color(BLUE)
-              Text(this.updateNote || '正在检查 GitHub…').fontSize(14).fontColor(MUTED)
-            }.width('100%')
-          } else if (this.offeredUpdate) {
-            Text('v' + this.offeredUpdate.version + '  ·  ' + sizeLabel(this.offeredUpdate.bytes))
-              .fontSize(15).fontColor(INK).width('100%')
-            this.action('下载更新', () => { this.downloadUpdate(); }, true)
+            if (this.updatePercent >= 0) {
+              Column({ space: 8 }) {
+                Row({ space: 8 }) {
+                  Text(this.updateNote).fontSize(14).fontColor(INK).layoutWeight(1)
+                  Text(this.updatePercent + '%').fontSize(14).fontWeight(FontWeight.Medium).fontColor(BLUE)
+                }.width('100%')
+                Progress({ value: this.updatePercent, total: 100, type: ProgressType.Linear })
+                  .color(BLUE).backgroundColor(LINE).width('100%')
+              }.width('100%')
+            } else {
+              Row({ space: 9 }) {
+                LoadingProgress().width(25).height(25).color(BLUE)
+                Text('正在检查更新…').fontSize(14).fontColor(MUTED)
+              }.width('100%')
+            }
           } else {
             this.action('检查更新', () => { this.checkUpdate(); }, true)
           }
           if (this.updateNote && !this.updateBusy) {
             Text(this.updateNote).fontSize(13).fontColor(MUTED).width('100%')
+          }
+          if (this.latestNotes) {
+            Text('v' + this.latestVersion + ' 更新内容').fontSize(14).fontWeight(FontWeight.Bold)
+              .fontColor(INK).width('100%')
+            Scroll() {
+              Text(this.latestNotes).fontSize(14).fontColor(INK).lineHeight(22).width('100%')
+            }.width('100%').constraintSize({ maxHeight: 205 }).align(Alignment.TopStart)
           }
         } else if (this.sheet === 'preview') {
           if (this.previewPdf) {
@@ -2820,8 +2930,11 @@ struct Index {
         if (this.toolNote && ['properties', 'checksum', 'batch-rename', 'paste-file', 'remove-offline'].includes(this.sheet)) {
           Text(this.toolNote).fontSize(13).fontColor(MUTED).width('100%')
         }
-      }.width('100%').constraintSize({ maxWidth: 520 }).padding({ left: 18, right: 18, top: 17, bottom: 24 })
-        .backgroundColor(PAPER).borderRadius({ topLeft: 24, topRight: 24 })
+      }.width('100%').constraintSize({ maxWidth: 520 })
+        .padding({
+          left: this.isFileActionSheet() ? 0 : 18, right: this.isFileActionSheet() ? 0 : 18,
+          top: this.isFileActionSheet() ? 0 : 17, bottom: this.isFileActionSheet() ? 0 : 24
+        }).backgroundColor(this.isFileActionSheet() ? WHITE : PAPER).borderRadius({ topLeft: 24, topRight: 24 })
     }.width('100%').height('100%')
   }
 

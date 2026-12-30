@@ -25,12 +25,30 @@ interface GitHubRelease {
   draft: boolean;
   prerelease: boolean;
   assets: GitHubAsset[];
+  body?: string | null;
 }
 
 export interface UpdatePackage {
   version: string;
   bytes: number;
   sha256: string;
+  notes?: string;
+}
+
+export interface LatestRelease {
+  version: string;
+  notes: string;
+  update?: UpdatePackage;
+}
+
+export function releaseNotes(value: string | null | undefined): string {
+  return (value ?? '').slice(0, 5000)
+    .replace(/\r\n/g, '\n')
+    .replace(/^\s{0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^\s{0,3}[-*][ \t]+/gm, '• ')
+    .replace(/\[([^\]\n]+)\]\([^\n)]+\)/g, '$1')
+    .replace(/\*\*|\x60/g, '')
+    .trim();
 }
 
 export function isNewerVersion(candidate: string, installed: string): boolean {
@@ -131,7 +149,7 @@ export class UpdateService {
     return undefined;
   }
 
-  async check(): Promise<UpdatePackage | undefined> {
+  async check(): Promise<LatestRelease | undefined> {
     const handle = http.createHttp();
     try {
       const reply = await handle.request(RELEASE_API, {
@@ -146,8 +164,12 @@ export class UpdateService {
         return undefined;
       }
       const version = release.tag_name.slice(1);
-      if (!isNewerVersion(version, this.installedVersion)) {
+      if (!VERSION.test(version)) {
         return undefined;
+      }
+      const notes = releaseNotes(release.body);
+      if (!isNewerVersion(version, this.installedVersion)) {
+        return { version: version, notes: notes };
       }
       const asset = release.assets.find((value: GitHubAsset): boolean =>
         value.name === packageName(version) && value.state === 'uploaded' &&
@@ -155,26 +177,35 @@ export class UpdateService {
       if (!asset || !asset.digest?.startsWith('sha256:')) {
         throw new Error('GitHub 发布页缺少更新包或校验值。');
       }
-      const update: UpdatePackage = { version: version, bytes: asset.size, sha256: asset.digest.slice(7) };
+      const update: UpdatePackage = { version: version, bytes: asset.size, sha256: asset.digest.slice(7), notes: notes };
       if (!validPackage(update)) {
         throw new Error('更新包信息不完整。');
       }
-      return update;
+      return { version: version, notes: notes, update: update };
     } finally {
       handle.destroy();
     }
   }
 
-  async download(update: UpdatePackage): Promise<void> {
+  async download(update: UpdatePackage, progress: (received: number) => void, verifying: () => void): Promise<void> {
     const temporary = this.context.filesDir + '/update-download.part';
     const target = this.path(update);
-    const session = rcp.createSession();
+    const session = rcp.createSession({
+      requestConfiguration: {
+        tracing: {
+          httpEventsHandler: {
+            onDownloadProgress: (_total: number, received: number): void => { progress(received); }
+          }
+        }
+      }
+    });
     try {
       const destination: rcp.DownloadToFile = { kind: 'file', file: temporary };
       const response = await session.downloadToFile(packageUrl(update.version), destination);
       if (response.statusCode !== 200) {
         throw new Error('更新下载失败（HTTP ' + response.statusCode + '）。');
       }
+      verifying();
       if (!await matchesFile(temporary, update)) {
         throw new Error('更新包校验失败，请重新下载。');
       }
