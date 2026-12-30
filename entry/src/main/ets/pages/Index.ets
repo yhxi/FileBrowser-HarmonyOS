@@ -7,12 +7,12 @@ import { UpdatePackage, UpdateService } from '../services/UpdateService';
 import { Breadcrumb, FILE_TYPES, breadcrumbs, displayFiles, fileType, isArchive } from '../services/Library';
 import { SavedLogin, clearLogin, readLogin, writeLogin } from '../services/LoginVault';
 
-const INK = '#132943';
-const MUTED = '#52677E';
-const BLUE = '#0866C2';
-const PALE_BLUE = '#E6F1FF';
-const PAPER = '#F5F8FD';
-const LINE = '#DFE8F4';
+const INK = '#142842';
+const MUTED = '#60758B';
+const BLUE = '#1075E6';
+const PALE_BLUE = '#EAF4FF';
+const PAPER = '#F3F6FB';
+const LINE = '#E5ECF4';
 const WHITE = '#FFFFFF';
 
 function sizeLabel(bytes: number): string {
@@ -100,7 +100,6 @@ struct Index {
   @State serverOrigin: string = '';
   @State serverSource: string = DEFAULT_SOURCE;
   @State addressInput: string = '';
-  @State sourceInput: string = DEFAULT_SOURCE;
   @State settingsError: string = '';
   @State installedVersion: string = '';
   @State pendingUpdate?: UpdatePackage = undefined;
@@ -122,6 +121,10 @@ struct Index {
   @State editorNote: string = '';
   @State previewTextReady: boolean = false;
   @State rememberLogin: boolean = true;
+  @State settingsPage: string = '';
+  @State testing: boolean = false;
+  @State testPassed: boolean = false;
+  @State showOtp: boolean = false;
 
   aboutToAppear(): void {
     this.initialize();
@@ -136,6 +139,7 @@ struct Index {
       if (saved) {
         const server = JSON.parse(saved) as ServerSettings;
         this.serverOrigin = server.origin;
+        this.addressInput = server.origin;
         this.serverSource = server.source;
         this.service.configure(server.origin, server.source);
         this.resumeLogin();
@@ -153,10 +157,42 @@ struct Index {
 
   private showServer(): void {
     this.addressInput = this.serverOrigin;
-    this.sourceInput = this.serverSource;
     this.settingsError = '';
-    this.title = '服务器设置';
-    this.sheet = 'server';
+    this.settingsPage = 'server';
+  }
+
+  private enteredOrigin(): string {
+    const origin = this.addressInput.trim().replace(/\/+$/, '');
+    return /^https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::[0-9]{1,5})?$/i.test(origin) ? origin : '';
+  }
+
+  private async testConnection(): Promise<void> {
+    const origin = this.enteredOrigin();
+    this.testPassed = false;
+    if (!origin) {
+      this.status = '请输入完整的服务器地址，例如 https://file.example.com。';
+      return;
+    }
+    if (!this.username.trim() || !this.password || this.testing || this.busy) {
+      return;
+    }
+    this.testing = true;
+    this.status = '';
+    try {
+      const client = new FileService();
+      client.configure(origin, origin === this.serverOrigin ? this.serverSource : DEFAULT_SOURCE);
+      await client.login(this.username.trim(), this.password, this.otp.trim());
+      await client.list('/');
+      this.testPassed = true;
+      this.status = '测试通过，可以登录。';
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        this.showOtp = true;
+      }
+      this.status = this.explain(error as Error);
+    } finally {
+      this.testing = false;
+    }
   }
 
   private async resumeLogin(): Promise<void> {
@@ -203,14 +239,10 @@ struct Index {
   }
 
   private async saveServer(): Promise<void> {
-    const origin = this.addressInput.trim().replace(/\/+$/, '');
-    const source = this.sourceInput.trim();
-    if (!/^https?:\/\/(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::[0-9]{1,5})?$/i.test(origin)) {
+    const origin = this.enteredOrigin();
+    const source = origin === this.serverOrigin ? this.serverSource : DEFAULT_SOURCE;
+    if (!origin) {
       this.settingsError = '请输入完整的服务器地址，例如 http://服务器地址:3923。';
-      return;
-    }
-    if (!source || source.includes('/')) {
-      this.settingsError = '请输入文件服务上的目录来源名称。';
       return;
     }
     if (this.transfer || this.busy || this.editorBusy || !this.settings) {
@@ -237,6 +269,7 @@ struct Index {
     this.password = '';
     this.otp = '';
     this.tab = 'files';
+    this.settingsPage = '';
     this.closeSheet();
     await this.resumeLogin();
   }
@@ -317,6 +350,10 @@ struct Index {
   onBackPress(): boolean {
     if (this.sheet) {
       this.closeSheet();
+      return true;
+    }
+    if (this.settingsPage) {
+      this.backFromSettings();
       return true;
     }
     if (this.tab !== 'files') {
@@ -412,6 +449,7 @@ struct Index {
       this.status = '请输入要搜索的文件名。';
       return;
     }
+    this.tab = 'files';
     this.useLibrary('search');
     this.filter = term;
     this.searched = term;
@@ -572,7 +610,13 @@ struct Index {
   }
 
   private async signIn(): Promise<void> {
-    if (!this.serverOrigin || !this.username.trim() || !this.password || this.busy) {
+    if (!this.username.trim() || !this.password || this.busy || this.testing) {
+      return;
+    }
+    const origin = this.enteredOrigin();
+    if (!origin || !this.settings) {
+      this.status = '请输入完整的服务器地址，例如 https://file.example.com。';
+      this.testPassed = false;
       return;
     }
     this.busy = true;
@@ -582,7 +626,14 @@ struct Index {
       const secret = this.password;
       const otp = this.otp.trim();
       const remember = this.rememberLogin;
+      const source = origin === this.serverOrigin ? this.serverSource : DEFAULT_SOURCE;
+      this.service.configure(origin, source);
       await this.service.login(user, secret, otp);
+      const config: ServerSettings = { origin: origin, source: source };
+      this.settings.putSync('server-settings', JSON.stringify(config));
+      await this.settings.flush();
+      this.serverOrigin = origin;
+      this.serverSource = source;
       this.restoreLibrary(user);
       this.password = '';
       this.otp = '';
@@ -603,6 +654,10 @@ struct Index {
         }
       }
     } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+        this.showOtp = true;
+      }
+      this.testPassed = false;
       this.status = this.explain(error as Error);
     } finally {
       this.busy = false;
@@ -642,6 +697,9 @@ struct Index {
     this.filter = '';
     this.status = '';
     this.tab = 'files';
+    this.settingsPage = '';
+    this.showOtp = false;
+    this.testPassed = false;
     this.closeSheet();
   }
 
@@ -701,11 +759,6 @@ struct Index {
       this.previewPath = '';
       this.previewUri = '';
     }
-  }
-
-  private showAdd(): void {
-    this.title = '新增';
-    this.sheet = 'add';
   }
 
   private showForm(kind: string, title: string, value: string = ''): void {
@@ -810,6 +863,8 @@ struct Index {
     try {
       if (mode === 'new') {
         await this.service.createFolder(childPath(folder, name, true));
+      } else if (mode === 'new-file') {
+        await this.service.createFile(childPath(folder, name));
       } else if (active && name !== active.name) {
         const newPath = childPath(parentPath(active.path), name, active.directory);
         await this.service.move([active], [newPath], 'rename');
@@ -1068,14 +1123,6 @@ struct Index {
     }
   }
 
-  private fileMark(item: FileItem): string {
-    if (item.directory) {
-      return 'DIR';
-    }
-    const split = item.name.lastIndexOf('.');
-    return split > 0 ? item.name.slice(split + 1).toUpperCase().slice(0, 4) : 'FILE';
-  }
-
   @Builder
   action(text: string, run: () => void, primary: boolean = false) {
     Button(text).type(ButtonType.Normal).fontSize(14).fontWeight(FontWeight.Medium)
@@ -1083,134 +1130,231 @@ struct Index {
       .borderRadius(13).height(44).padding({ left: 14, right: 14 }).onClick(run)
   }
 
+  private folderLabel(): string {
+    if (this.library === 'favorites') {
+      return '收藏';
+    }
+    if (this.library === 'recent') {
+      return '最近访问';
+    }
+    if (this.library === 'search') {
+      return '搜索结果';
+    }
+    return this.path === '/' ? '全部文件' : this.path.replace(/\/+$/, '').split('/').pop() ?? '全部文件';
+  }
+
+  private allVisibleSelected(): boolean {
+    const visible = this.visible();
+    return visible.length > 0 && visible.every((item: FileItem): boolean => this.selection.includes(item.path));
+  }
+
+  private selectVisible(): void {
+    const paths = this.visible().map((item: FileItem): string => item.path);
+    if (this.allVisibleSelected()) {
+      this.selection = this.selection.filter((path: string): boolean => !paths.includes(path));
+    } else {
+      this.selection = Array.from(new Set([...this.selection, ...paths]));
+    }
+  }
+
+  private itemIcon(item: FileItem): Resource {
+    if (item.directory) {
+      return $r('app.media.ui_folder');
+    }
+    if (/\.(js|ts|py|json|ya?ml|xml|toml|css|html|sh)$/i.test(item.name)) {
+      return $r('app.media.ui_code');
+    }
+    const kind = fileType(item);
+    if (kind === '图片') {
+      return $r('app.media.ui_image');
+    }
+    if (kind === '视频' || kind === '音频') {
+      return $r('app.media.ui_media');
+    }
+    return kind === '压缩包' ? $r('app.media.ui_archive') : $r('app.media.ui_doc');
+  }
+
+  private backFromSettings(): void {
+    this.settingsPage = this.settingsPage === 'home' ? '' : 'home';
+  }
+
   @Builder
   loginScreen() {
     Scroll() {
-      Column({ space: 15 }) {
-        Text('文件空间').fontSize(39).fontWeight(FontWeight.Bold).fontColor(WHITE)
-          .width('100%').padding({ left: 24, top: 38, bottom: 38 })
-          .backgroundColor(BLUE).borderRadius(25)
-        Text('登录文件服务').fontSize(25).fontWeight(FontWeight.Bold).fontColor(INK).width('100%')
-          .margin({ top: 20 })
-        Row({ space: 8 }) {
-          Text(this.serverOrigin || '尚未设置文件服务器').fontSize(14).fontColor(MUTED).layoutWeight(1)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          this.action('服务器设置', () => { this.showServer(); })
-        }.width('100%')
-        TextInput({ placeholder: '用户名', text: this.username }).height(52).backgroundColor(WHITE)
-          .fontColor(INK).onChange((value: string) => { this.username = value; })
+      Column({ space: 12 }) {
+        Row({ space: 10 }) {
+          Image($r('app.media.ui_brand')).width(40).height(40)
+          Text('登录 File').fontSize(27).fontWeight(FontWeight.Bold).fontColor(INK)
+        }.width('100%').margin({ bottom: 16 })
+        TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(51).borderRadius(12)
+          .type(InputType.URL).backgroundColor(WHITE).fontColor(INK).border({ width: 1, color: LINE })
+          .enabled(!this.busy && !this.testing).onChange((value: string) => {
+            this.addressInput = value; this.status = ''; this.testPassed = false;
+          })
+        TextInput({ placeholder: '账号', text: this.username }).height(51).borderRadius(12)
+          .backgroundColor(WHITE).fontColor(INK).border({ width: 1, color: LINE })
+          .enabled(!this.busy && !this.testing).onChange((value: string) => {
+            this.username = value; this.status = ''; this.testPassed = false;
+          })
         TextInput({ placeholder: '密码', text: this.password }).type(InputType.Password)
-          .height(52).backgroundColor(WHITE).fontColor(INK).onChange((value: string) => { this.password = value; })
-        TextInput({ placeholder: '双重验证码（如已启用）', text: this.otp }).type(InputType.Number)
-          .height(52).backgroundColor(WHITE).fontColor(INK).onChange((value: string) => { this.otp = value; })
-        Row() {
-          Text('记住登录').fontColor(INK).fontSize(14).layoutWeight(1)
-          Toggle({ type: ToggleType.Switch, isOn: this.rememberLogin }).selectedColor(BLUE)
-            .accessibilityText('记住登录').onChange((value: boolean) => { this.rememberLogin = value; })
-        }.width('100%').height(44)
-        Button(this.busy ? '正在连接…' : '登录').width('100%').height(52).borderRadius(15)
-          .backgroundColor(BLUE).enabled(!this.busy && !!this.serverOrigin && !!this.username.trim() && !!this.password)
-          .onClick(() => { this.signIn(); })
-        Row({ space: 8 }) {
-          this.action(this.offeredUpdate ? '发现新版本' : '版本更新', () => { this.showUpdates(); })
-          if (this.pendingUpdate) {
-            this.action('打开', () => { this.openUpdate(); }, true)
-          }
-        }.width('100%')
-        if (this.status) {
-          Text(this.status).fontSize(14).fontColor('#8E3725').width('100%')
+          .height(51).borderRadius(12).backgroundColor(WHITE).fontColor(INK).border({ width: 1, color: LINE })
+          .enabled(!this.busy && !this.testing).onChange((value: string) => {
+            this.password = value; this.status = ''; this.testPassed = false;
+          })
+        if (this.showOtp) {
+          TextInput({ placeholder: '双重验证码（如已启用）', text: this.otp }).type(InputType.Number)
+            .height(51).backgroundColor(WHITE).fontColor(INK).borderRadius(12)
+            .onChange((value: string) => { this.otp = value; })
         }
-      }.width('100%').constraintSize({ maxWidth: 500 }).padding({ left: 24, right: 24, top: 32, bottom: 24 })
+        Row({ space: 10 }) {
+          Button(this.testing ? '测试中…' : '测试连接').layoutWeight(1).height(46).borderRadius(12)
+            .fontColor(BLUE).backgroundColor(PALE_BLUE)
+            .enabled(!this.busy && !this.testing && !!this.addressInput.trim() && !!this.username.trim() && !!this.password)
+            .onClick(() => { this.testConnection(); })
+          Button(this.busy ? '登录中…' : '登录').layoutWeight(1).height(46).borderRadius(12)
+            .backgroundColor(BLUE)
+            .enabled(!this.busy && !this.testing && !!this.addressInput.trim() && !!this.username.trim() && !!this.password)
+            .onClick(() => { this.signIn(); })
+        }.width('100%').margin({ top: 5 })
+        if (this.status) {
+          Text(this.status).fontSize(13).fontColor(this.testPassed ? '#117653' : '#9D402F').width('100%')
+        }
+        if (this.serverOrigin && (this.pendingUpdate || this.offeredUpdate)) {
+          this.action(this.pendingUpdate ? '打开更新包' : '发现新版本', () => {
+            if (this.pendingUpdate) { this.openUpdate(); } else { this.showUpdates(); }
+          })
+        }
+      }.width('100%').constraintSize({ maxWidth: 460 }).padding({ left: 23, right: 23, top: 42, bottom: 28 })
     }.width('100%').height('100%').align(Alignment.Top)
   }
 
   @Builder
-  heading() {
-    Row({ space: 8 }) {
-      Text(this.tab === 'transfers' ? '传输中心' : this.library === 'favorites' ? '收藏' :
-        this.library === 'recent' ? '最近访问' : this.library === 'search' ? '全盘搜索' : '文件')
-        .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
-      if (this.pendingUpdate) {
-        this.action('打开更新包', () => { this.openUpdate(); }, true)
-      } else if (this.offeredUpdate) {
-        this.action('发现新版本', () => { this.showUpdates(); })
+  iconButton(icon: Resource, label: string, run: () => void, active: boolean = false) {
+    Button() {
+      Image(icon).width(20).height(20)
+    }.type(ButtonType.Normal).height(40).width(40).padding(0).borderRadius(11)
+      .backgroundColor(active ? PALE_BLUE : PAPER).accessibilityText(label).onClick(run)
+  }
+
+  @Builder
+  toolButton(icon: Resource, label: string, run: () => void, primary: boolean = false) {
+    Button() {
+      Row({ space: 7 }) {
+        Image(icon).width(19).height(19)
+        Text(label).fontSize(13).fontWeight(FontWeight.Medium).fontColor(primary ? WHITE : INK)
       }
-      Button('···').fontSize(24).fontColor(INK).backgroundColor(WHITE).height(44).width(44).padding(0)
-        .accessibilityText('账户和设置').onClick(() => {
-        this.title = '账户';
-        this.sheet = 'account';
-      })
-    }.width('100%').padding({ left: 20, right: 20, top: 12, bottom: 12 })
+    }.type(ButtonType.Normal).height(42).padding({ left: 11, right: 11 }).borderRadius(11)
+      .backgroundColor(primary ? BLUE : WHITE).border({ color: primary ? BLUE : LINE, width: 1 })
+      .accessibilityText(label).onClick(run)
+  }
+
+  @Builder
+  heading() {
+    Row({ space: 9 }) {
+      this.iconButton($r('app.media.ui_menu'), '导航', () => { this.title = '导航'; this.sheet = 'navigation'; })
+      if (this.tab === 'files') {
+        Row({ space: 6 }) {
+          Image($r('app.media.ui_brand')).width(29).height(29)
+          Text('File').fontSize(19).fontWeight(FontWeight.Bold).fontColor(INK)
+        }
+        Row({ space: 5 }) {
+          Image($r('app.media.ui_search')).width(18).height(18)
+          TextInput({ placeholder: '搜索文件', text: this.filter }).height(40).layoutWeight(1)
+            .backgroundColor(Color.Transparent).fontColor(INK).padding(0)
+            .enterKeyType(EnterKeyType.Search).onChange((value: string) => { this.filter = value; })
+            .onSubmit(() => { this.searchEverywhere(this.filter); })
+        }.height(42).padding({ left: 10, right: 9 }).borderRadius(21).backgroundColor(PAPER).layoutWeight(1)
+      } else {
+        Text('传输中心').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+      }
+      this.iconButton($r('app.media.ui_settings'), '设置', () => { this.settingsPage = 'home'; },
+        !!this.pendingUpdate || !!this.offeredUpdate)
+    }.width('100%').backgroundColor(WHITE).padding({ left: 12, right: 12, top: 9, bottom: 9 })
+      .border({ width: { bottom: 1 }, color: LINE })
   }
 
   @Builder
   fileHeader() {
-    Column({ space: 9 }) {
-      Row({ space: 8 }) {
-        TextInput({ placeholder: this.library === 'folder' ? '搜索当前目录' : '搜索文件', text: this.filter })
-          .height(48).borderRadius(13).backgroundColor('#edf2f9').fontColor(INK).layoutWeight(1)
-          .enterKeyType(EnterKeyType.Search).onChange((value: string) => { this.filter = value; })
-          .onSubmit(() => { this.searchEverywhere(this.filter); })
-        this.action('全盘搜索', () => { this.searchEverywhere(this.filter); })
+    Column({ space: 11 }) {
+      Row({ space: 6 }) {
+        Column({ space: 3 }) {
+          Text(this.folderLabel()).width('100%').fontSize(23).fontWeight(FontWeight.Bold).fontColor(INK)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
+            .width('100%').fontSize(12).fontColor(MUTED)
+        }.layoutWeight(1)
+        Row({ space: 2 }) {
+          this.iconButton($r('app.media.ui_list'), '列表视图', () => { this.grid = false; this.saveLibrary(); }, !this.grid)
+          this.iconButton($r('app.media.ui_grid'), '网格视图', () => { this.grid = true; this.saveLibrary(); }, this.grid)
+        }.borderRadius(12).backgroundColor(PAPER)
+        this.iconButton($r('app.media.ui_filter'), '按文件类型筛选', () => {
+          this.title = '文件类型'; this.sheet = 'type';
+        }, this.kind !== '全部')
+        this.iconButton($r('app.media.ui_refresh'), '刷新', () => { this.refreshView(); })
       }.width('100%')
-      if (this.library === 'folder') {
+      if (this.selection.length) {
+        Row({ space: 7 }) {
+          Text('已选 ' + this.selection.length + ' 项').fontColor(INK).fontSize(13).layoutWeight(1)
+          this.action('下载', () => { this.download(this.chosen()); }, true)
+          this.action('更多', () => { this.title = '批量操作'; this.sheet = 'batch'; })
+          this.action('取消', () => { this.selection = []; })
+        }.width('100%')
+      } else if (this.library === 'folder') {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(7) } }) {
+          this.toolButton($r('app.media.ui_upload'), '上传', () => { this.selectUploads(); }, true)
+          this.toolButton($r('app.media.ui_folder_add'), '新建文件夹', () => { this.showForm('new', '新建文件夹'); })
+          this.toolButton($r('app.media.ui_file_add'), '新建文件', () => { this.showForm('new-file', '新建文件', '新建文本.txt'); })
+        }.width('100%')
+      }
+      if (this.library === 'folder' && this.path !== '/') {
         Scroll() {
-          Row({ space: 5 }) {
-            ForEach(breadcrumbs(this.serverSource, this.path), (crumb: Breadcrumb) => {
-              Button(crumb.name + (crumb.path === this.path ? '' : '  ›')).height(37).fontSize(13)
+          Row({ space: 4 }) {
+            Image($r('app.media.ui_folder')).width(19).height(19)
+            ForEach(breadcrumbs('全部文件', this.path), (crumb: Breadcrumb) => {
+              Button(crumb.name + (crumb.path === this.path ? '' : '  ›')).height(35).fontSize(12)
                 .fontColor(crumb.path === this.path ? INK : BLUE).backgroundColor(WHITE)
-                .padding({ left: 8, right: 8 }).onClick(() => { this.load(crumb.path); })
+                .padding({ left: 5, right: 5 }).onClick(() => { this.load(crumb.path); })
             }, (crumb: Breadcrumb): string => crumb.path)
           }
         }.width('100%').scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
       }
-      if (this.selection.length) {
-        Row({ space: 7 }) {
-          Text('已选 ' + this.selection.length + ' 项').fontColor(INK).fontSize(14).layoutWeight(1)
-          this.action('下载', () => { this.download(this.chosen()); })
-          this.action('更多', () => { this.title = '已选 ' + this.selection.length + ' 项'; this.sheet = 'batch'; })
-          this.action('取消', () => { this.selection = []; })
-        }.width('100%')
-      } else {
-        Row({ space: 7 }) {
-          if (this.library !== 'recent') {
-            Button(this.sort + ((this.sort === '名称') !== this.reversed ? ' ↑' : ' ↓')).height(41).fontSize(13)
-              .backgroundColor(WHITE).fontColor(MUTED).padding({ left: 8, right: 8 })
-              .onClick(() => { this.title = '排序'; this.sheet = 'sort'; })
-          }
-          Text(this.visible().length + (this.library === 'search' && this.results.length >= 120 ? '+ 项' : ' 项'))
-            .fontColor(MUTED).fontSize(12).layoutWeight(1)
-          this.action(this.kind === '全部' ? '筛选' : this.kind, () => { this.title = '文件类型'; this.sheet = 'type'; })
-          Button(this.grid ? '☰' : '▦').height(44).width(41).padding(0).fontSize(21)
-            .backgroundColor(WHITE).fontColor(BLUE).accessibilityText(this.grid ? '切换到列表' : '切换到网格')
-            .onClick(() => { this.grid = !this.grid; this.saveLibrary(); })
-        }.width('100%')
-      }
       if (this.clipboardCount && this.library === 'folder') {
-        Row({ space: 8 }) {
+        Row({ space: 7 }) {
           Text('待' + (this.clipboardAction === 'move' ? '移动 ' : '复制 ') + this.clipboardCount + ' 项')
-            .fontColor(INK).fontSize(14).layoutWeight(1)
+            .fontColor(INK).fontSize(13).layoutWeight(1)
           this.action('粘贴到此处', () => { this.paste(); }, true)
           this.action('取消', () => { this.clipboard = []; this.clipboardCount = 0; })
         }.width('100%')
       }
-    }.width('100%').padding({ left: 18, right: 18, bottom: 10 })
+      Row({ space: 4 }) {
+        this.selectBox(this.allVisibleSelected(), '全选当前结果', () => { this.selectVisible(); })
+        Button(this.sort + ((this.sort === '名称') !== this.reversed ? ' ↑' : ' ↓')).height(38).fontSize(13)
+          .backgroundColor(Color.Transparent).fontColor(MUTED).padding({ left: 3, right: 3 }).layoutWeight(1)
+          .onClick(() => { this.title = '排序'; this.sheet = 'sort'; })
+        Text('大小').width(58).fontSize(12).fontColor(MUTED).textAlign(TextAlign.End)
+        Blank().width(30)
+      }.width('100%').height(40).padding({ left: 2, right: 6 }).borderRadius(9).backgroundColor(PAPER)
+    }.width('100%').padding({ left: 12, right: 12, top: 12, bottom: 4 })
+  }
+
+  @Builder
+  selectBox(checked: boolean, label: string, run: () => void) {
+    Button() {
+      Stack() {
+        if (checked) {
+          Image($r('app.media.ui_check')).width(15).height(15)
+        }
+      }.width(16).height(16).borderRadius(4)
+        .backgroundColor(checked ? BLUE : WHITE).border({ width: 1, color: checked ? BLUE : '#9AACC0' })
+    }.type(ButtonType.Normal).width(34).height(40).padding(0)
+      .backgroundColor(Color.Transparent).accessibilityText(label).onClick(run)
   }
 
   @Builder
   fileIcon(item: FileItem) {
-    if (item.directory) {
-      Stack({ alignContent: Alignment.TopStart }) {
-        Rect().width(23).height(10).radius(4).fill('#2D8ADB').position({ x: 4, y: 5 })
-        Rect().width(39).height(27).radius(6).fill('#61B3F7').position({ x: 4, y: 12 })
-      }.width(48).height(45).onClick(() => { this.openItem(item); })
-    } else {
-      Text(this.fileMark(item)).width(43).height(44).textAlign(TextAlign.Center)
-        .fontSize(10).fontWeight(FontWeight.Bold).fontColor(BLUE)
-        .backgroundColor(fileType(item) === '图片' ? '#E2F6EF' :
-          fileType(item) === '压缩包' ? '#FFF1DB' : PALE_BLUE)
-        .borderRadius(12).onClick(() => { this.openItem(item); })
-    }
+    Stack() {
+      Image(this.itemIcon(item)).width(22).height(22)
+    }.width(35).height(35).borderRadius(9).backgroundColor(PAPER).onClick(() => { this.openItem(item); })
   }
 
   @Builder
@@ -1238,25 +1382,25 @@ struct Index {
 
   @Builder
   fileRow(item: FileItem) {
-    Row({ space: 12 }) {
+    Row({ space: 6 }) {
+      this.selectBox(this.selection.includes(item.path), '选择 ' + item.name, () => { this.toggle(item); })
       this.fileIcon(item)
-      Column({ space: 5 }) {
-        Text(item.name).fontSize(15).fontWeight(FontWeight.Medium).fontColor(INK)
-          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
-        Text(this.library !== 'folder' ? parentPath(item.path) : (item.directory ? '文件夹' : sizeLabel(item.size)) +
-          (item.modified ? '  ·  ' + item.modified.slice(0, 10) : ''))
-          .fontSize(12).fontColor(MUTED).maxLines(1).width('100%')
+      Column({ space: 4 }) {
+        Text(item.name).fontSize(14).fontWeight(FontWeight.Medium).fontColor(INK)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        if (this.library !== 'folder') {
+          Text(parentPath(item.path)).fontSize(11).fontColor(MUTED).maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis }).width('100%')
+        }
       }.layoutWeight(1).onClick(() => { this.openItem(item); })
-        .gesture(LongPressGesture().onAction(() => { this.toggle(item); }))
-      Button('···').fontSize(20).fontColor(BLUE)
-        .width(38).height(42).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText(item.name + ' 的操作')
-        .onClick(() => { this.showDetails(item); })
-      Button(this.selection.includes(item.path) ? '●' : '○').fontSize(21).fontColor(BLUE)
-        .width(36).height(42).padding(0).backgroundColor(Color.Transparent)
-        .accessibilityText((this.selection.includes(item.path) ? '取消选择 ' : '选择 ') + item.name)
-        .onClick(() => { this.toggle(item); })
-    }.width('100%').padding({ left: 12, right: 4, top: 9, bottom: 9 })
+        .gesture(LongPressGesture().onAction(() => { this.showDetails(item); }))
+      Text(item.directory ? '—' : sizeLabel(item.size)).width(58).fontSize(11).fontColor(MUTED)
+        .textAlign(TextAlign.End).maxLines(1)
+      Button() {
+        Image($r('app.media.ui_more')).width(17).height(17)
+      }.width(30).height(42).padding(0).backgroundColor(Color.Transparent)
+        .accessibilityText(item.name + ' 的操作').onClick(() => { this.showDetails(item); })
+    }.width('100%').height(58).padding({ left: 0, right: 3 })
       .backgroundColor(this.selection.includes(item.path) ? PALE_BLUE : WHITE)
   }
 
@@ -1282,7 +1426,6 @@ struct Index {
             }.width('100%').height('100%').columnsTemplate('1fr 1fr').columnsGap(10).rowsGap(10)
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
               .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-              .padding({ bottom: this.library === 'folder' && !this.selection.length ? 59 : 0 })
           } else {
             List() {
               ForEach(this.visible(), (item: FileItem) => {
@@ -1292,16 +1435,11 @@ struct Index {
               .divider({ strokeWidth: 1, color: LINE, startMargin: 58, endMargin: 10 })
               .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
               .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-              .contentEndOffset(this.library === 'folder' && !this.selection.length ? 69 : 0)
           }
         }.width('100%').height('100%').onRefreshing(() => { this.refreshView(); })
-        if (!this.selection.length && this.library === 'folder') {
-          Button('＋').fontSize(26).fontColor(WHITE).backgroundColor(BLUE).width(53).height(53).padding(0)
-            .type(ButtonType.Circle).accessibilityText('新增文件或文件夹')
-            .margin({ right: 12, bottom: 12 }).onClick(() => { this.showAdd(); })
-        }
-      }.layoutWeight(1).width('100%').padding({ left: 18, right: 18, bottom: 8 })
-    }.width('100%').layoutWeight(1)
+      }.layoutWeight(1).width('100%').padding({ left: 12, right: 12, bottom: 8 })
+    }.width('100%').layoutWeight(1).backgroundColor(WHITE).borderRadius(16).clip(true)
+      .border({ width: 1, color: LINE })
   }
 
   @Builder
@@ -1344,14 +1482,74 @@ struct Index {
   }
 
   @Builder
-  bottomTab(text: string, mark: string, selected: boolean, run: () => void) {
-    Column({ space: 2 }) {
-      Text(mark).fontSize(22).fontColor(selected ? BLUE : MUTED)
-      Text(text).fontSize(12).fontColor(selected ? BLUE : MUTED)
-        .fontWeight(selected ? FontWeight.Bold : FontWeight.Medium)
-    }.height(50).layoutWeight(1).justifyContent(FlexAlign.Center)
-      .borderRadius(12).backgroundColor(selected ? PALE_BLUE : WHITE)
-      .accessibilityText(text).onClick(run)
+  settingsRow(name: string, detail: string, go: () => void) {
+    Row({ space: 9 }) {
+      Column({ space: 4 }) {
+        Text(name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(INK).width('100%')
+        if (detail) {
+          Text(detail).fontSize(12).fontColor(MUTED).width('100%').maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.layoutWeight(1)
+      Text('›').fontSize(22).fontColor(MUTED)
+    }.width('100%').constraintSize({ minHeight: 60 }).padding({ left: 14, right: 14, top: 10, bottom: 10 })
+      .borderRadius(11).border({ width: 1, color: LINE }).backgroundColor(WHITE).onClick(go)
+  }
+
+  @Builder
+  sectionLabel(label: string) {
+    Text(label).fontSize(12).fontWeight(FontWeight.Medium).fontColor(MUTED).width('100%')
+      .padding({ left: 3, top: 11, bottom: 1 })
+  }
+
+  @Builder
+  settingsScreen() {
+    Scroll() {
+      Column({ space: 8 }) {
+        Row() {
+          Text(this.settingsPage === 'server' ? '服务器设置' : this.settingsPage === 'account' ? '账号管理' :
+            this.settingsPage === 'appearance' ? '显示与排序' : '设置')
+            .fontSize(26).fontWeight(FontWeight.Bold).fontColor(INK).layoutWeight(1)
+          this.action('返回', () => { this.backFromSettings(); })
+        }.width('100%').margin({ bottom: 10 })
+        if (this.settingsPage === 'home') {
+          this.sectionLabel('账号与连接')
+          this.settingsRow('服务器设置', this.serverOrigin || '尚未连接', () => { this.showServer(); })
+          this.settingsRow('账号管理', this.username || '尚未登录', () => { this.settingsPage = 'account'; })
+          this.sectionLabel('文件与传输')
+          this.settingsRow('显示与排序', this.grid ? '网格视图' : '列表视图', () => { this.settingsPage = 'appearance'; })
+          this.settingsRow('传输记录', this.history.length + ' 条记录', () => {
+            this.settingsPage = ''; this.tab = 'transfers';
+          })
+          this.sectionLabel('应用与版本')
+          this.settingsRow('版本更新', this.pendingUpdate ? '已下载，等待签名' : this.offeredUpdate ?
+            '发现 v' + this.offeredUpdate.version : '当前版本 v' + this.installedVersion, () => { this.showUpdates(); })
+        } else if (this.settingsPage === 'server') {
+          this.sectionLabel('服务器地址')
+          TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(51).fontColor(INK)
+            .backgroundColor(WHITE).borderRadius(11).border({ width: 1, color: LINE }).type(InputType.URL)
+            .onChange((value: string) => { this.addressInput = value; this.settingsError = ''; })
+          if (this.settingsError) {
+            Text(this.settingsError).fontSize(13).fontColor('#9D402F').width('100%')
+          }
+          this.action('保存', () => { this.saveServer(); }, true)
+        } else if (this.settingsPage === 'account') {
+          this.sectionLabel('当前账号')
+          Text(this.username || '尚未登录').fontSize(18).fontWeight(FontWeight.Medium).fontColor(INK)
+            .width('100%').padding(14).borderRadius(11).backgroundColor(WHITE)
+          if (this.ready) {
+            Text('已启用记住登录。退出登录会清除本机凭据。').fontSize(13).fontColor(MUTED).width('100%')
+            this.action('退出登录', () => { this.signOut(); })
+          }
+        } else {
+          this.sectionLabel('默认文件视图')
+          this.settingsRow('列表', this.grid ? '' : '当前视图', () => { this.grid = false; this.saveLibrary(); })
+          this.settingsRow('网格', this.grid ? '当前视图' : '', () => { this.grid = true; this.saveLibrary(); })
+          this.sectionLabel('排序')
+          this.settingsRow('文件排序', this.sort, () => { this.title = '排序'; this.sheet = 'sort'; })
+        }
+      }.width('100%').constraintSize({ maxWidth: 560 }).padding({ left: 16, right: 16, top: 16, bottom: 24 })
+    }.width('100%').height('100%').align(Alignment.Top)
   }
 
   @Builder
@@ -1367,21 +1565,13 @@ struct Index {
             .accessibilityText('关闭提示').onClick(() => { this.status = ''; })
         }.width('100%').padding({ left: 12, right: 3 }).backgroundColor(PALE_BLUE).borderRadius(12)
       }
-      Row({ space: 4 }) {
-        this.bottomTab('文件', '▤', this.tab === 'files' && this.library === 'folder', () => {
-          this.tab = 'files';
-          this.useLibrary('folder');
-        })
-        this.bottomTab('收藏', '☆', this.tab === 'files' && this.library === 'favorites', () => {
-          this.tab = 'files';
-          this.useLibrary('favorites');
-        })
-        this.bottomTab('最近', '◷', this.tab === 'files' && this.library === 'recent', () => {
-          this.tab = 'files';
-          this.useLibrary('recent');
-        })
-        this.bottomTab('传输', '⇅', this.tab === 'transfers', () => { this.tab = 'transfers'; })
-      }.width('100%')
+      if (this.tab === 'files') {
+        Row() {
+          Text(this.visible().length + ' 项').fontSize(12).fontColor(MUTED).layoutWeight(1)
+          Text(sizeLabel(this.visible().reduce((size: number, item: FileItem): number =>
+            size + (item.directory ? 0 : item.size), 0))).fontSize(12).fontColor(MUTED)
+        }.width('100%').height(28)
+      }
     }.padding({ left: 14, right: 14, top: 6, bottom: 9 }).width('100%')
       .border({ width: { top: 1 }, color: LINE })
   }
@@ -1451,11 +1641,6 @@ struct Index {
               }, this.kind === kind)
             })
           }.width('100%')
-        } else if (this.sheet === 'add') {
-          Row({ space: 8 }) {
-            this.action('上传文件', () => { this.selectUploads(); }, true)
-            this.action('新建文件夹', () => { this.showForm('new', '新建文件夹'); })
-          }.width('100%')
         } else if (this.sheet === 'batch') {
           Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
             this.action('全选当前结果', () => {
@@ -1467,7 +1652,7 @@ struct Index {
             this.action('删除', () => { this.askDelete(this.chosen()); })
             this.action('压缩', () => { this.showArchive(this.chosen()); })
           }.width('100%')
-        } else if (this.sheet === 'new' || this.sheet === 'rename' || this.sheet === 'archive' ||
+        } else if (this.sheet === 'new' || this.sheet === 'new-file' || this.sheet === 'rename' || this.sheet === 'archive' ||
           this.sheet === 'extract') {
           TextInput({ placeholder: '名称', text: this.field }).height(49).backgroundColor(WHITE)
             .fontColor(INK).onChange((value: string) => { this.field = value; })
@@ -1489,23 +1674,17 @@ struct Index {
         } else if (this.sheet === 'overwrite') {
           Text('上传的新文件将替换服务器上的同名文件。').fontSize(14).fontColor(MUTED).width('100%')
           this.action('确认覆盖', () => { this.overwrite(); }, true)
-        } else if (this.sheet === 'account') {
-          Text(this.username || this.serverSource).fontSize(16).fontColor(INK).width('100%')
-          Text(this.serverOrigin).fontSize(13).fontColor(MUTED).width('100%')
-          Row({ space: 7 }) {
-            this.action('服务器设置', () => { this.showServer(); })
-            this.action('版本更新', () => { this.showUpdates(); })
-            this.action('退出登录', () => { this.signOut(); }, true)
-          }.width('100%')
-        } else if (this.sheet === 'server') {
-          TextInput({ placeholder: '服务器地址', text: this.addressInput }).height(49).backgroundColor(WHITE)
-            .fontColor(INK).onChange((value: string) => { this.addressInput = value; })
-          TextInput({ placeholder: '目录来源名称', text: this.sourceInput }).height(49).backgroundColor(WHITE)
-            .fontColor(INK).onChange((value: string) => { this.sourceInput = value; })
-          if (this.settingsError) {
-            Text(this.settingsError).fontSize(13).fontColor('#8E3725').width('100%')
-          }
-          this.action('保存', () => { this.saveServer(); }, true)
+        } else if (this.sheet === 'navigation') {
+          this.settingsRow('全部文件', '', () => {
+            this.tab = 'files'; this.useLibrary('folder'); this.closeSheet();
+          })
+          this.settingsRow('收藏', '', () => {
+            this.tab = 'files'; this.useLibrary('favorites'); this.closeSheet();
+          })
+          this.settingsRow('最近访问', '', () => {
+            this.tab = 'files'; this.useLibrary('recent'); this.closeSheet();
+          })
+          this.settingsRow('传输中心', '', () => { this.tab = 'transfers'; this.closeSheet(); })
         } else if (this.sheet === 'updates') {
           Text('当前版本 ' + this.installedVersion).fontSize(14).fontColor(MUTED).width('100%')
           if (this.pendingUpdate) {
@@ -1566,11 +1745,14 @@ struct Index {
 
   build() {
     Stack({ alignContent: Alignment.Center }) {
-      if (this.ready) {
+      if (this.settingsPage) {
+        this.settingsScreen()
+      } else if (this.ready) {
         Column() {
           this.heading()
           if (this.tab === 'files') {
-            this.fileScreen()
+            Column() { this.fileScreen() }.layoutWeight(1).width('100%')
+              .padding({ left: 9, right: 9, top: 9 })
           } else {
             this.transfersScreen()
           }
@@ -1582,6 +1764,6 @@ struct Index {
       if (this.sheet) {
         this.modalSurface()
       }
-    }.width('100%').height('100%').backgroundColor(WHITE)
+    }.width('100%').height('100%').backgroundColor(PAPER)
   }
 }

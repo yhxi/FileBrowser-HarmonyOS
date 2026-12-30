@@ -263,6 +263,11 @@ export class FileService {
     await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&isDir=true&override=false');
   }
 
+  async createFile(path: string): Promise<void> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/octet-stream' };
+    await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&override=false', headers, new ArrayBuffer(0));
+  }
+
   async remove(item: FileItem): Promise<void> {
     await this.request(http.RequestMethod.DELETE, this.fileRoute(item.path));
   }
