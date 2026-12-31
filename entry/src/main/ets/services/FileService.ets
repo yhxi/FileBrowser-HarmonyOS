@@ -42,6 +42,26 @@ export interface FileItem {
   mime: string;
 }
 
+export interface ShareLink {
+  hash: string;
+  path?: string;
+  source?: string;
+  shareURL?: string;
+  expire?: number;
+  canEditShare?: boolean;
+}
+
+interface ShareRequest {
+  path: string;
+  source: string;
+  expires: string;
+  unit: string;
+  allowCreate: boolean;
+  allowModify: boolean;
+  allowDelete: boolean;
+  allowReplacements: boolean;
+}
+
 interface MoveItem {
   fromSource: string;
   toSource: string;
@@ -295,14 +315,25 @@ export class FileService {
     return result;
   }
 
-  async search(term: string): Promise<FileItem[]> {
+  async search(term: string, folder: string = ''): Promise<FileItem[]> {
     await this.renewIfNeeded();
     const params: Record<string, string> = { 'query': term, 'sources': this.source, 'limit': '120' };
-    const reply = await this.request(http.RequestMethod.GET, '/api/tools/search?' + query(params));
+    const scoped: Record<string, string> = { 'query': term, 'scope': this.source + ':' + folder, 'limit': '120' };
+    let relative = false;
+    let reply: http.HttpResponse;
+    try {
+      reply = await this.request(http.RequestMethod.GET, '/api/tools/search?' + query(folder ? scoped : params));
+      relative = !!folder;
+    } catch (error) {
+      if (!folder || !(error instanceof ApiError) || error.status !== 400) {
+        throw error as Error;
+      }
+      reply = await this.request(http.RequestMethod.GET, '/api/tools/search?' + query(params));
+    }
     const hits = JSON.parse(reply.result as string) as SearchHit[];
     return (hits ?? []).filter((hit: SearchHit): boolean => hit.source === this.source && hit.path !== '/')
       .map((hit: SearchHit): FileItem => {
-        const path = '/' + hit.path.replace(/^\/+|\/+$/g, '');
+        const path = (relative ? folder : '/') + hit.path.replace(/^\/+|\/+$/g, '');
         const directory = hit.type === 'directory';
         return {
           name: path.slice(path.lastIndexOf('/') + 1), path: path + (directory ? '/' : ''),
@@ -320,6 +351,38 @@ export class FileService {
 
   async createFolder(path: string): Promise<void> {
     await this.request(http.RequestMethod.POST, this.fileRoute(path) + '&isDir=true&override=false');
+  }
+
+  async listShares(): Promise<ShareLink[]> {
+    await this.renewIfNeeded();
+    const reply = await this.request(http.RequestMethod.GET, '/api/share/list');
+    return (JSON.parse(reply.result as string) as ShareLink[] | null) ?? [];
+  }
+
+  async createShare(item: FileItem, days: number): Promise<ShareLink> {
+    await this.renewIfNeeded();
+    const body: ShareRequest = {
+      path: item.path, source: this.source, expires: String(days), unit: 'days',
+      allowCreate: false, allowModify: false, allowDelete: false, allowReplacements: false
+    };
+    const response = await this.request(http.RequestMethod.POST, '/api/share',
+      { 'Content-Type': 'application/json' }, JSON.stringify(body));
+    const result = JSON.parse(response.result as string) as ShareLink;
+    if (!result.hash) {
+      throw new Error('服务器未返回分享链接，请在分享管理里查看。');
+    }
+    return result;
+  }
+
+  shareUrl(share: ShareLink): string {
+    const url = share.shareURL;
+    return url && /^https?:\/\//i.test(url) ? url :
+      this.server + '/public/share/' + encodeURIComponent(share.hash);
+  }
+
+  async revokeShare(hash: string): Promise<void> {
+    await this.renewIfNeeded();
+    await this.request(http.RequestMethod.DELETE, '/api/share?' + query({ 'hash': hash }));
   }
 
   async createFile(path: string, content: string = ''): Promise<void> {
